@@ -124,11 +124,23 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       && point[1] < height * 0.075 && point[0] > width * 0.8)
     && headerLabels.some(({ bbox }) => edge.geometry.some(([x, y]) =>
       x >= bbox.x - 36 && x <= bbox.x + bbox.w + 36 && y >= bbox.y - 24 && y <= bbox.y + bbox.h + 24));
-  const isTextAreaStroke = edge => isListStroke(edge) || isHeaderStroke(edge);
+  const isPageBorder = edge => {
+    if (edge.source === 'manual' || edge.detector === 'MANUAL') return false;
+    if (edge.cad_reason === 'image-border-review') return true;
+    const points = edge.geometry;
+    if (!Array.isArray(points) || points.length < 2 ||
+        !points.every(point => Array.isArray(point) && point.slice(0, 2).length === 2 && point.slice(0, 2).every(Number.isFinite))) return false;
+    const xs = points.map(point => point[0]), ys = points.map(point => point[1]);
+    const margin = Math.max(4, Math.min(10, Math.min(width, height) * 0.009));
+    const xSpan = Math.max(...xs) - Math.min(...xs), ySpan = Math.max(...ys) - Math.min(...ys);
+    return (xSpan >= 28 && (Math.max(...ys) <= margin || Math.min(...ys) >= height - margin))
+      || (ySpan >= 28 && (Math.max(...xs) <= margin || Math.min(...xs) >= width - margin));
+  };
+  const isExcludedStroke = edge => isPageBorder(edge) || isListStroke(edge) || isHeaderStroke(edge);
   const selectedEdges = rawEdges.filter(edge => {
     if (!edge) return false;
     if (edge.source === 'manual' && edge.detector === 'MANUAL') return true;
-    if (edge.cad_include !== true || isTextAreaStroke(edge)) return false;
+    if (edge.cad_include !== true || isExcludedStroke(edge)) return false;
     if (modelPipes.get(String(edge.id))?.state === 'primary') return true;
     if (hasComponentModel) return candidateComponentIds.has(String(edge.component_id ?? ''));
     return edge.component_role !== 'ambiguous' && (!hasTopologyHints || edge.topology_network_candidate === true);
@@ -334,7 +346,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   const reviewEdges = hasComponentModel
     ? rawEdges.filter(edge => {
         if (!edge) return false;
-        if (isTextAreaStroke(edge)) return false;
+        if (isExcludedStroke(edge)) return false;
         if (edge.cad_include === true) return false;
         const componentId = String(edge.component_id ?? '');
         if (!candidateComponentIds.has(componentId)) return false;
@@ -357,7 +369,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
           (Math.min(...ys) < margin || Math.max(...ys) > height - margin));
         return !nearPageFrame;
       })
-    : rawEdges.filter(edge => edge?.cad_include === true && !isTextAreaStroke(edge) && (
+    : rawEdges.filter(edge => edge?.cad_include === true && !isExcludedStroke(edge) && (
         edge.component_role === 'ambiguous' ||
         (hasTopologyHints && edge.component_role !== 'ambiguous' && edge.topology_network_candidate !== true)
       ));
@@ -390,7 +402,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       .map(raw => Array.isArray(raw) && raw.length >= 2 ? [num(raw[0], NaN), num(raw[1], NaN)] : null)
       .filter(raw => raw && raw.every(Number.isFinite));
     if (points.length < 2) continue;
-    if (isTextAreaStroke({ geometry: points })) continue;
+    if (isExcludedStroke({ geometry: points })) continue;
     const shape = JSON.stringify(points);
     const reverseShape = JSON.stringify([...points].reverse());
     if (seenSemanticGeometry.has(shape) || seenSemanticGeometry.has(reverseShape)) continue;
@@ -410,7 +422,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     if (!(candidate?.ink_support >= 0.7) || candidate.points?.length !== 2) continue;
     const points = candidate.points;
     if (!points.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) continue;
-    if (isTextAreaStroke({ geometry: points })) continue;
+    if (isExcludedStroke({ geometry: points })) continue;
     const covered = pipes.some(pipe => pipe.visible !== false && pipe.points.slice(1).some((end, offset) => {
       const start = pipe.points[offset];
       const dx = end[0] - start[0], dy = end[1] - start[1];

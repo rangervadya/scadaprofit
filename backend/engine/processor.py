@@ -3141,18 +3141,32 @@ def _long_blue_ink_routes(bgr: np.ndarray) -> list[dict[str, Any]]:
     )
     if lines is None:
         return []
-    halo = cv2.dilate(ink, np.ones((5, 5), np.uint8))
+    halo = cv2.dilate(ink, np.ones((3, 3), np.uint8))
     routes = []
+    minimum_fragment = max(18, round(scale * 0.022))
     for x0, y0, x1, y1 in sorted(lines.reshape(-1, 4), key=lambda line: -math.dist(line[:2], line[2:])):
-        support = _sample_line_support(halo, x0, y0, x1, y1)
-        if support < 0.70:
-            continue
-        if any(all(_point_to_segment_distance(point, *route['points']) <= 3
-                   for point in ((x0, y0), (x1, y1))) for route in routes):
-            continue
-        routes.append({'points': [[int(x0), int(y0)], [int(x1), int(y1)]], 'ink_support': round(support, 3)})
-        if len(routes) >= 30:
-            break
+        samples = math.ceil(math.dist((x0, y0), (x1, y1))) + 1
+        xs = np.rint(np.linspace(x0, x1, samples)).astype(int)
+        ys = np.rint(np.linspace(y0, y1, samples)).astype(int)
+        supported = np.flatnonzero(halo[ys, xs])
+        # Hough proposes an axis. Publish only runs with ink along that axis.
+        breaks = np.flatnonzero(np.diff(supported) > 2) + 1
+        for run in np.split(supported, breaks):
+            if run.size < minimum_fragment:
+                continue
+            first, last = int(run[0]), int(run[-1])
+            start, end = [int(xs[first]), int(ys[first])], [int(xs[last]), int(ys[last])]
+            if math.dist(start, end) < minimum_fragment:
+                continue
+            support = run.size / (last - first + 1)
+            if support < 0.9 or any(
+                all(_point_to_segment_distance(point, *route['points']) <= 3 for point in (start, end))
+                for route in routes
+            ):
+                continue
+            routes.append({'points': [start, end], 'ink_support': round(support, 3)})
+            if len(routes) >= 30:
+                return routes
     return routes
 
 
