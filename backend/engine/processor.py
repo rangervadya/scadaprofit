@@ -3120,6 +3120,33 @@ def _text_region_mask(shape: tuple[int, int], annotations: list[dict[str, Any]] 
             cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
     return mask
 
+def _long_blue_ink_routes(bgr: np.ndarray) -> list[dict[str, Any]]:
+    """Find long straight pen strokes for CAD review, without changing topology."""
+    height, width = bgr.shape[:2]
+    scale = min(height, width)
+    blue, green, red = cv2.split(bgr.astype(np.int16))
+    ink = ((blue - red > 12) & (blue - green > 4)).astype(np.uint8) * 255
+    lines = cv2.HoughLinesP(
+        ink, 1, np.pi / 180, threshold=max(30, round(scale * 0.07)),
+        minLineLength=max(65, round(scale * 0.11)), maxLineGap=max(4, round(scale * 0.021)),
+    )
+    if lines is None:
+        return []
+    halo = cv2.dilate(ink, np.ones((5, 5), np.uint8))
+    routes = []
+    for x0, y0, x1, y1 in sorted(lines.reshape(-1, 4), key=lambda line: -math.dist(line[:2], line[2:])):
+        support = _sample_line_support(halo, x0, y0, x1, y1)
+        if support < 0.70:
+            continue
+        if any(all(_point_to_segment_distance(point, *route['points']) <= 3
+                   for point in ((x0, y0), (x1, y1))) for route in routes):
+            continue
+        routes.append({'points': [[int(x0), int(y0)], [int(x1), int(y1)]], 'ink_support': round(support, 3)})
+        if len(routes) >= 30:
+            break
+    return routes
+
+
 def extract_segments(gray: np.ndarray, ink: np.ndarray, annotations: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     h, w = gray.shape[:2]
     min_dim = min(w, h)
@@ -5155,6 +5182,7 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
     timings_ms['total_through_final_dxf'] = round((export_finished - job_started) * 1000.0, 1)
     _progress('EXPORT', f'Final CAD exports written in {timings_ms["total_through_final_dxf"]:.1f} ms from analysis start')
     graph={"schema":"cad-reconstruction-graph/1.2","status":"needs_review","analysisStatus":"complete" if processing_complete else "incomplete","complete":processing_complete,"incompleteReasons":incomplete_reasons,
+           "inkRouteCandidates":_long_blue_ink_routes(bgr),
            "checkpointing":{"enabled":True,"directory":".checkpoints","resumeBehavior":"successful OCR/PIPE tiles are restored; failed tiles are retried on the next analysis run"},
            "exportPolicy":{"processingComplete":bool(processing_complete),"partialExports":"review-only-watermarked","referenceTrace":"editable-source-contours-not-semantic-pipes","centerlineTrace":"editable-open-source-ink-polylines-not-semantic-pipes","cadDraft":"structured-review-draft-until-engineering-validation","engineeringApprovalRequired":True},
            "image":{"width":w,"height":h},

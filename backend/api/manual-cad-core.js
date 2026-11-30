@@ -386,6 +386,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
 
   // Qwen routes are added only from the server's separately validated set.
   // Unvalidated semanticRoutes remain review-only and are never promoted here.
+  const seenSemanticGeometry = new Set();
   const primarySemanticRoutes = Array.isArray(graph?.primarySemanticRoutes) ? graph.primarySemanticRoutes : [];
   for (const route of primarySemanticRoutes) {
     if (route?.primary_validated === false) continue;
@@ -393,6 +394,10 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       .map(raw => Array.isArray(raw) && raw.length >= 2 ? [num(raw[0], NaN), num(raw[1], NaN)] : null)
       .filter(raw => raw && raw.every(Number.isFinite));
     if (points.length < 2) continue;
+    const shape = JSON.stringify(points);
+    const reverseShape = JSON.stringify([...points].reverse());
+    if (seenSemanticGeometry.has(shape) || seenSemanticGeometry.has(reverseShape)) continue;
+    seenSemanticGeometry.add(shape);
     const routeId = safeId(`qwen_${route.id || pipes.length + 1}`, `qwen_${pipes.length + 1}`);
     if (usedPipeIds.has(routeId)) continue;
     usedPipeIds.add(routeId);
@@ -401,6 +406,24 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       kind: ['branch', 'riser'].includes(String(route.kind || '')) ? String(route.kind) : 'pipe',
       points, visible: true, source: 'qwen-ink-validated', reviewOnly: false
     });
+  }
+
+  const inkRoutes = Array.isArray(graph?.inkRouteCandidates) ? graph.inkRouteCandidates : [];
+  for (const [index, candidate] of inkRoutes.slice(0, 30).entries()) {
+    if (!(candidate?.ink_support >= 0.7) || candidate.points?.length !== 2) continue;
+    const points = candidate.points;
+    if (!points.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) continue;
+    const existing = pipes.some(pipe => {
+      const start = pipe.points[0], end = pipe.points.at(-1);
+      return (distance2d(start, points[0]) <= 8 && distance2d(end, points[1]) <= 8)
+        || (distance2d(end, points[0]) <= 8 && distance2d(start, points[1]) <= 8);
+    });
+    if (existing) continue;
+    const id = safeId(`review_ink_${index + 1}`, 'review_ink');
+    if (usedPipeIds.has(id)) continue;
+    usedPipeIds.add(id);
+    pipes.push({ id, name: '', diameter: '', kind: 'pipe', points, visible: true, reviewOnly: true,
+      reviewReason: 'Длинный штрих найден на подложке. Сверьте его начало и конец по эскизу.' });
   }
 
   const junctions = [];

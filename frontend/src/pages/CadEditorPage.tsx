@@ -895,6 +895,15 @@ export function CadEditorPage() {
 
           {selectedPipe ? (
             <div className="stack stack--sm">
+              {selectedPipe.reviewOnly && (
+                <Button size="sm" onClick={() => patch((current) => ({
+                  ...current,
+                  pipes: current.pipes.map((pipe) => pipe.id === selectedPipe.id
+                    ? { ...pipe, reviewOnly: false, reviewReason: '' } : pipe),
+                }))}>
+                  Подтвердить линию для экспорта
+                </Button>
+              )}
               <Field label="Наименование">
                 <input
                   className="input input--sm"
