@@ -411,12 +411,18 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const points = candidate.points;
     if (!points.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) continue;
     if (isTextAreaStroke({ geometry: points })) continue;
-    const existing = pipes.some(pipe => {
-      const start = pipe.points[0], end = pipe.points.at(-1);
-      return (distance2d(start, points[0]) <= 8 && distance2d(end, points[1]) <= 8)
-        || (distance2d(end, points[0]) <= 8 && distance2d(start, points[1]) <= 8);
-    });
-    if (existing) continue;
+    const covered = pipes.some(pipe => pipe.visible !== false && pipe.points.slice(1).some((end, offset) => {
+      const start = pipe.points[offset];
+      const dx = end[0] - start[0], dy = end[1] - start[1];
+      const length = Math.hypot(dx, dy);
+      if (length < 1) return false;
+      return points.every(([x, y]) => {
+        const along = ((x - start[0]) * dx + (y - start[1]) * dy) / length;
+        const across = Math.abs((x - start[0]) * dy - (y - start[1]) * dx) / length;
+        return along >= -3 && along <= length + 3 && across <= 3;
+      });
+    }));
+    if (covered) continue;
     const id = safeId(`review_ink_${index + 1}`, 'review_ink');
     if (usedPipeIds.has(id)) continue;
     usedPipeIds.add(id);

@@ -574,16 +574,24 @@ OCR_LIST_ROW_RESPONSE_SCHEMA = {
 }
 
 
-def _format_numbered_ocr_row(parsed: dict[str, Any]) -> str:
+def _clean_numbered_ocr_fields(parsed: dict[str, Any]) -> dict[str, str]:
     position = str(parsed.get('position') or '').strip()
-    designation = str(parsed.get('designation') or '').strip()
+    designation = ' '.join(str(parsed.get('designation') or '').split())
     code = str(parsed.get('code') or '').strip()
-    if not re.fullmatch(r'[0-9]{1,2}', position):
-        position = '?'
-    if not re.search(r'[А-Яа-яЁёA-Za-zΔ]', designation):
-        designation = '?'
-    if not re.fullmatch(r'[0-9?]{3,6}', code):
-        code = '?'
+    if re.fullmatch(r'[①-⑳]', position):
+        position = str(ord(position) - ord('①') + 1)
+    if code.startswith('(') and code.endswith(')'):
+        code = code[1:-1].strip()
+    return {
+        'position': position if re.fullmatch(r'[0-9]{1,2}', position) else '?',
+        'designation': designation if re.search(r'[А-Яа-яЁёA-Za-zΔ]', designation) else '?',
+        'code': code if re.fullmatch(r'[0-9?]{3,6}', code) else '?',
+    }
+
+
+def _format_numbered_ocr_row(parsed: dict[str, Any]) -> str:
+    fields = _clean_numbered_ocr_fields(parsed)
+    position, designation, code = fields['position'], fields['designation'], fields['code']
     if position == designation == code == '?':
         return '?'
     return f'{position}) {designation} ({code})'
@@ -929,7 +937,7 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
                 diagnostics=diag, format_schema=schema
             )
             if dense_list and any(key in parsed for key in ('position', 'designation', 'code')):
-                fields = {key: parsed.get(key) for key in ('position', 'designation', 'code')}
+                fields = _clean_numbered_ocr_fields(parsed)
                 if _analysis_has_qwen_budget(row_timeout, 0, 90):
                     retry_diag: dict[str, Any] = {}
                     diag['color_retry'] = retry_diag
@@ -944,8 +952,9 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
                         first_text, _, first_confident = normalize({**parsed, 'text': _format_numbered_ocr_row(fields)})
                         second_text, _, second_confident = normalize({**reread, 'text': _format_numbered_ocr_row(reread)})
                         diag['agreed'] = first_confident and second_confident and first_text == second_text
+                        reread_fields = _clean_numbered_ocr_fields(reread)
                         for key, value in fields.copy().items():
-                            candidate = reread.get(key)
+                            candidate = reread_fields[key]
                             current = str(value or '').strip()
                             replacement = str(candidate or '').strip()
                             if not current or current in ('?', '[?]'):

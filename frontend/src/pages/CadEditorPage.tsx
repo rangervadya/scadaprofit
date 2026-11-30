@@ -147,6 +147,7 @@ export function CadEditorPage() {
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [showSource, setShowSource] = useState(false);
+  const [sourceOpacity, setSourceOpacity] = useState(0.55);
   const [decodedSource, setDecodedSource] = useState<string | null>(null);
   const [showGrid, setShowGrid] = useState(false);
   const [showReviewPipes, setShowReviewPipes] = useState(false);
@@ -650,6 +651,16 @@ export function CadEditorPage() {
             <span className="field__hint">Подложка не загружена</span>
           )}
           <div className="divider" />
+          {showSource && project.sourceUrl && (
+            <Field label="Яркость подложки">
+              <select className="select select--sm" value={sourceOpacity} onChange={(event) => setSourceOpacity(Number(event.target.value))}>
+                <option value={0.3}>30%</option>
+                <option value={0.55}>55%</option>
+                <option value={0.8}>80%</option>
+                <option value={1}>100%</option>
+              </select>
+            </Field>
+          )}
           <h4>Слои</h4>
           <label className="check">
             <input type="checkbox" checked={showGrid} onChange={(event) => setShowGrid(event.target.checked)} />
@@ -657,7 +668,7 @@ export function CadEditorPage() {
           </label>
           <label className="check">
             <input type="checkbox" checked={showReviewPipes} onChange={(event) => setShowReviewPipes(event.target.checked)} />
-            <span>Линии на проверке</span>
+            <span>Линии на проверке ({project.pipes.filter((pipe) => pipe.reviewOnly).length})</span>
           </label>
           <label className="check">
             <input type="checkbox" checked={showReviewLabels} onChange={(event) => setShowReviewLabels(event.target.checked)} />
@@ -758,7 +769,7 @@ export function CadEditorPage() {
                   href={sourceHref}
                   width={project.width}
                   height={project.height}
-                  opacity="0.55"
+                  opacity={sourceOpacity}
                   preserveAspectRatio="none"
                 />
               ) : null}
@@ -895,6 +906,7 @@ export function CadEditorPage() {
 
           {selectedPipe ? (
             <div className="stack stack--sm">
+              {selectedPipe.reviewOnly && selectedPipe.reviewReason && <p className="field__hint">{selectedPipe.reviewReason}</p>}
               {selectedPipe.reviewOnly && (
                 <Button size="sm" onClick={() => patch((current) => ({
                   ...current,
