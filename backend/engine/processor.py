@@ -562,6 +562,33 @@ OCR_ROW_RESPONSE_SCHEMA: dict[str, Any] = {
     'required': ['text', 'confidence'],
 }
 
+OCR_LIST_ROW_RESPONSE_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'position': {'type': ['string', 'null']},
+        'designation': {'type': ['string', 'null']},
+        'code': {'type': ['string', 'null']},
+        'confidence': {'type': 'number'},
+    },
+    'required': ['position', 'designation', 'code', 'confidence'],
+}
+
+
+def _format_numbered_ocr_row(parsed: dict[str, Any]) -> str:
+    position = str(parsed.get('position') or '').strip()
+    designation = str(parsed.get('designation') or '').strip()
+    code = str(parsed.get('code') or '').strip()
+    if not re.fullmatch(r'[0-9]{1,2}', position):
+        position = '?'
+    if not re.search(r'[А-Яа-яЁёA-Za-zΔ]', designation):
+        designation = '?'
+    if not re.fullmatch(r'[0-9?]{3,6}', code):
+        code = '?'
+    if position == designation == code == '?':
+        return '?'
+    return f'{position}) {designation} ({code})'
+
+
 OCR_ROWS_RESPONSE_SCHEMA: dict[str, Any] = {
     'type': 'object',
     'properties': {
@@ -762,7 +789,7 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
             confidence *= 100.0
         confidence = max(0.0, min(100.0, confidence))
         alnum = bool(re.search(r'[A-Za-zА-Яа-я0-9ØøΦφДдУу]', text))
-        return text, confidence, bool(confidence >= 58 and alnum and text != '?')
+        return text, confidence, bool(confidence >= 58 and alnum and '?' not in text)
 
     def make_result(row: dict[str, Any], box: tuple[int, int, int, int],
                     parsed_row: Any, *, diag: dict[str, Any], fallback: bool = False) -> dict[str, Any]:
@@ -880,13 +907,29 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
             'Верни один JSON-объект с полями text и confidence, а для числовой таблицы также cells. '
             'confidence — число 0..100, не завышай уверенность.'
         )
+        schema = OCR_ROW_RESPONSE_SCHEMA
+        if dense_list:
+            schema = OCR_LIST_ROW_RESPONSE_SCHEMA
+            prompt = (
+                'Перепиши одну строку рукописного списка с изображения. '
+                'position — цифры номера в кружке слева, designation — обозначение между номером и кодом, '
+                'code — цифры последней группы в скобках, без скобок, с ведущими нулями. '
+                'Для нечитаемого поля верни null. Для частично читаемого кода замени пропущенные цифры на ?. '
+                'Сохрани кириллицу, знаки +, цифры и сокращения буквально. '
+                'Не вычисляй номер по порядку и не дополняй обозначение по смыслу. '
+                'Верни только JSON с полями position, designation, code, confidence. '
+                'Оцени уверенность числом от 0 до 100.'
+            )
         try:
             row_timeout = max(8.0, min(25.0, float(timeout) / max(1, len(rows))))
             parsed, resize_scale, sent_size = _qwen_call(
                 crop, prompt, url=url, model=model, timeout=row_timeout,
                 max_edge=max_edge, num_predict=max(128, min(320, int(max_tokens))),
-                diagnostics=diag, format_schema=OCR_ROW_RESPONSE_SCHEMA
+                diagnostics=diag, format_schema=schema
             )
+            if dense_list and any(key in parsed for key in ('position', 'designation', 'code')):
+                diag['fields'] = {key: parsed.get(key) for key in ('position', 'designation', 'code')}
+                parsed = {**parsed, 'text': _format_numbered_ocr_row(parsed)}
             diag['sent_size'] = list(sent_size)
             _row_text, row_confidence, row_verified = normalize(parsed)
             cell_results = make_cell_results(
