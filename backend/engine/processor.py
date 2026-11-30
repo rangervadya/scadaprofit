@@ -589,6 +589,13 @@ def _clean_numbered_ocr_fields(parsed: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _shared_ocr_code(first: str, second: str) -> str:
+    """Retain only digits two complete readings have in common."""
+    if len(first) != len(second) or not re.fullmatch(r'[0-9]{3,6}', second):
+        return '?'
+    return ''.join(a if a == b else '?' for a, b in zip(first, second))
+
+
 def _format_numbered_ocr_row(parsed: dict[str, Any]) -> str:
     fields = _clean_numbered_ocr_fields(parsed)
     position, designation, code = fields['position'], fields['designation'], fields['code']
@@ -962,6 +969,8 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
                             elif key == 'code' and '?' in current and len(current) == len(replacement) and replacement.isascii() and replacement.isdigit():
                                 if all(a == '?' or a == b for a, b in zip(current, replacement)):
                                     fields[key] = candidate
+                            elif key == 'code' and first_confident and second_confident and current != replacement:
+                                fields[key] = _shared_ocr_code(current, replacement)
                     except Exception as error:
                         retry_diag['error'] = str(error)[:180]
                 diag['fields'] = fields
@@ -3129,12 +3138,18 @@ def _text_region_mask(shape: tuple[int, int], annotations: list[dict[str, Any]] 
             cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
     return mask
 
-def _long_blue_ink_routes(bgr: np.ndarray) -> list[dict[str, Any]]:
+def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Find long straight pen strokes for CAD review, without changing topology."""
     height, width = bgr.shape[:2]
     scale = min(height, width)
     blue, green, red = cv2.split(bgr.astype(np.int16))
     ink = ((blue - red > 12) & (blue - green > 4)).astype(np.uint8) * 255
+    for box in text_boxes or []:
+        x, y, box_width, box_height = (int(box[key]) for key in ('x', 'y', 'w', 'h'))
+        left, top = max(0, x), max(0, y)
+        right, bottom = min(width, x + box_width), min(height, y + box_height)
+        if right > left and bottom > top:
+            ink[top:bottom, left:right] = 0
     lines = cv2.HoughLinesP(
         ink, 1, np.pi / 180, threshold=max(30, round(scale * 0.07)),
         minLineLength=max(65, round(scale * 0.11)), maxLineGap=max(4, round(scale * 0.021)),
@@ -5205,7 +5220,10 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
     timings_ms['total_through_final_dxf'] = round((export_finished - job_started) * 1000.0, 1)
     _progress('EXPORT', f'Final CAD exports written in {timings_ms["total_through_final_dxf"]:.1f} ms from analysis start')
     graph={"schema":"cad-reconstruction-graph/1.2","status":"needs_review","analysisStatus":"complete" if processing_complete else "incomplete","complete":processing_complete,"incompleteReasons":incomplete_reasons,
-           "inkRouteCandidates":_long_blue_ink_routes(bgr),
+           "inkRouteCandidates":_long_blue_ink_routes(bgr, [
+               block['bbox'] for block in ocr_status.get('qwen', {}).get('block_diagnostics', [])
+               if block.get('strategy') == 'numbered-left-margin-row-crops' and block.get('bbox')
+           ]),
            "checkpointing":{"enabled":True,"directory":".checkpoints","resumeBehavior":"successful OCR/PIPE tiles are restored; failed tiles are retried on the next analysis run"},
            "exportPolicy":{"processingComplete":bool(processing_complete),"partialExports":"review-only-watermarked","referenceTrace":"editable-source-contours-not-semantic-pipes","centerlineTrace":"editable-open-source-ink-polylines-not-semantic-pipes","cadDraft":"structured-review-draft-until-engineering-validation","engineeringApprovalRequired":True},
            "image":{"width":w,"height":h},
