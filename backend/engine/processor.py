@@ -973,6 +973,40 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
                                 fields[key] = _shared_ocr_code(current, replacement)
                     except Exception as error:
                         retry_diag['error'] = str(error)[:180]
+                if _analysis_has_qwen_budget(row_timeout, 0, 120):
+                    code_diag: dict[str, Any] = {}
+                    diag['code_crop'] = code_diag
+                    try:
+                        suffix = color_crop.crop((int(color_crop.width * 0.30), 0, color_crop.width, color_crop.height))
+                        zoom = max(2, min(4, math.ceil(110 / suffix.height)))
+                        suffix = suffix.resize((suffix.width * zoom, suffix.height * zoom), Image.Resampling.LANCZOS)
+                        code_read, _, _ = _qwen_call(
+                            suffix,
+                            'Прочитай только последний код в круглых скобках справа. '
+                            'Передай цифры с ведущими нулями. Если цифра не читается, поставь ?. '
+                            'Если кода на изображении нет, верни null. Ответ JSON: code и confidence (0–100).',
+                            url=url, model=model, timeout=row_timeout, max_edge=max_edge, num_predict=96,
+                            diagnostics=code_diag, format_schema={
+                                'type': 'object',
+                                'properties': {
+                                    'code': {'type': ['string', 'null']},
+                                    'confidence': {'type': 'number'},
+                                },
+                                'required': ['code', 'confidence'],
+                            },
+                        )
+                        closeup = _clean_numbered_ocr_fields(code_read)['code']
+                        _, closeup_confidence, _ = normalize(code_read)
+                        if closeup_confidence >= 70 and re.fullmatch(r'[0-9]{3,6}', closeup):
+                            current_code = fields['code']
+                            if current_code == '?' or (len(current_code) == len(closeup) and
+                                    all(a == '?' or a == b for a, b in zip(current_code, closeup))):
+                                fields['code'] = closeup
+                            elif current_code != closeup:
+                                fields['code'] = _shared_ocr_code(current_code, closeup)
+                                diag['agreed'] = False
+                    except Exception as error:
+                        code_diag['error'] = str(error)[:180]
                 diag['fields'] = fields
                 parsed = {**parsed, 'text': _format_numbered_ocr_row(fields)}
             diag['sent_size'] = list(sent_size)
