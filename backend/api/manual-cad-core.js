@@ -426,7 +426,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const cy = bbox.y + bbox.h / 2;
     const listFragment = ['qwen3-vl', 'tesseract', 'tesseract-tile'].includes(raw.source)
       && listBoxes.some(box => cx >= box.x && cx < box.x + box.w && cy >= box.y && cy < box.y + box.h);
-    const unassignedNote = raw.source === 'qwen3-vl-block' && !raw.targetId;
+    const unassignedNote = raw.source === 'qwen3-vl-block' && !raw.targetId && !(raw.ocrAgreed || raw.ocr_agreed);
     seenLabelIds.add(labelId);
     labels.push({ id: safeId(labelId, 'ocr'), text: textValue, x, y, size: Math.min(height * (noteRow ? 0.65 : 1), 24), rotation: 0, anchor: noteRow ? 'start' : 'middle', reviewOnly: listFragment || unassignedNote || uncertainText || raw.state === 'review' || raw.verified === false || raw.include === false });
   };

@@ -164,6 +164,7 @@ def build_document_model(width: int, height: int, nodes: list[dict[str, Any]],
             "state": "primary" if verified else "review",
             "source": str(annotation.get("source") or "ocr"),
             "noteRow": bool(annotation.get("note_row")),
+            "ocrAgreed": bool(annotation.get("ocr_agreed")),
             "confidence": _confidence(float(annotation.get("confidence", 0) or 0) / 100.0),
         })
 

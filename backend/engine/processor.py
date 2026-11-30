@@ -930,7 +930,7 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
             )
             if dense_list and any(key in parsed for key in ('position', 'designation', 'code')):
                 fields = {key: parsed.get(key) for key in ('position', 'designation', 'code')}
-                if '?' in _format_numbered_ocr_row(fields) and _analysis_has_qwen_budget(row_timeout, 0, 90):
+                if _analysis_has_qwen_budget(row_timeout, 0, 90):
                     retry_diag: dict[str, Any] = {}
                     diag['color_retry'] = retry_diag
                     try:
@@ -941,6 +941,9 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
                             max_edge=max_edge, num_predict=max(128, min(320, int(max_tokens))),
                             diagnostics=retry_diag, format_schema=schema,
                         )
+                        first_text, _, first_confident = normalize({**parsed, 'text': _format_numbered_ocr_row(fields)})
+                        second_text, _, second_confident = normalize({**reread, 'text': _format_numbered_ocr_row(reread)})
+                        diag['agreed'] = first_confident and second_confident and first_text == second_text
                         for key, value in fields.copy().items():
                             candidate = reread.get(key)
                             current = str(value or '').strip()
@@ -972,6 +975,7 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
                 result = [make_result(row, box, parsed, diag=diag, fallback=True)]
                 if 'fields' in diag:
                     result[0]['ocr_fields'] = diag['fields']
+                    result[0]['ocr_agreed'] = bool(diag.get('agreed'))
         except Exception as error:
             diag['error'] = (str(error).strip() or error.__class__.__name__)[:180]
             diag['confidence'] = 0.0
@@ -1329,7 +1333,7 @@ def _run_handwritten_block_ocr(original: Image.Image, seed_items: list[dict[str,
                 fields = item.get('ocr_fields')
                 if fields and positions.get(str(fields.get('position') or '').strip(), 0) > 1:
                     item['text'] = _format_numbered_ocr_row({**fields, 'position': None})
-                    item['verified'] = item['include'] = False
+                    item['verified'] = item['include'] = item['ocr_agreed'] = False
             for cells in rows_by_index.values():
                 cells.sort(key=lambda item: item['bbox']['x'])
                 if len(cells) > 1 and all(
@@ -2764,7 +2768,7 @@ def ocr_annotations(image_path: str, gray: np.ndarray, checkpoint_dir: str | Pat
         item['id'] = f'A{index}'
         recognized = str(item.get('text', ''))
         uncertain = '?' in recognized or re.search(r'\\[A-Za-z]+|[<>]', recognized)
-        if uncertain or item.get('source') == 'qwen3-vl-block':
+        if uncertain or (item.get('source') == 'qwen3-vl-block' and not item.get('ocr_agreed')):
             item['verified'] = False
             item['include'] = False
     status = {
