@@ -718,7 +718,7 @@ def _detect_handwritten_row_bands(image: Image.Image, block: dict[str, Any]) -> 
 def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[dict[str, int]], *,
                           url: str, model: str, timeout: float, max_edge: int,
                           max_tokens: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """OCR numbered rows in pairs, retrying incomplete/uncertain rows individually.
+    """Read dense lists one row at a time and smaller tables in pairs.
 
     A pair crop keeps the same horizontal context and, after Ollama's max-edge
     resize, approximately the same pixel height per row as a single-row crop.
@@ -729,7 +729,9 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
     results: list[dict[str, Any]] = []
     row_diags: list[dict[str, Any]] = []
     batch_diags: list[dict[str, Any]] = []
-    batch_size = max(1, min(2, int(os.getenv('QWEN_OCR_ROW_BATCH_SIZE', '2'))))
+    dense_list = len(rows) >= 8
+    default_batch_size = '1' if dense_list else '2'
+    batch_size = max(1, min(2, int(os.getenv('QWEN_OCR_ROW_BATCH_SIZE', default_batch_size))))
     batches = [rows[index:index + batch_size] for index in range(0, len(rows), batch_size)]
     _progress('OCR', f'Handwritten rows: {len(rows)} detected; batches={len(batches)}')
 
@@ -851,6 +853,10 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
         box = row_box(row)
         left, top, right, bottom = box
         crop = image.crop((left, top, right, bottom)).convert('RGB')
+        if dense_list:
+            # The red channel separates blue handwriting from the light paper.
+            # Keep the crop geometry intact for back-projecting any cell boxes.
+            crop = ImageOps.autocontrast(crop.getchannel('R'), cutoff=1).convert('RGB')
         scale = min(4.0, max(2.5, 84.0 / max(1.0, crop.height)))
         crop = crop.resize((max(1, int(round(crop.width * scale))),
                             max(1, int(round(crop.height * scale)))), Image.Resampling.LANCZOS)
@@ -976,7 +982,7 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
                 batch_diag['fallback_reason'] = 'paired_request_failed'
         else:
             batch_diag['request_mode'] = 'single_row'
-            batch_diag['fallback_reason'] = 'odd_final_row'
+            batch_diag['fallback_reason'] = 'isolated_dense_list_row' if dense_list else 'odd_final_row'
 
         for index, row in enumerate(batch):
             box = row_box(row)

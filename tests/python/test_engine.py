@@ -1859,7 +1859,7 @@ class Recovery431RegressionTests(unittest.TestCase):
                 {'text': f'{idx*2-1}) Test row (0{idx*2-1:03d})', 'confidence': 75},
                 {'text': f'{idx*2}) Test row (0{idx*2:03d})', 'confidence': 75},
             ]}, 1.0, crop.size
-        with patch('processor._qwen_call', side_effect=fake_qwen):
+        with patch.dict(os.environ, {'QWEN_OCR_ROW_BATCH_SIZE': '2'}), patch('processor._qwen_call', side_effect=fake_qwen):
             lines, diagnostics = processor._run_handwritten_block_ocr(
                 image, [], url='http://ollama.test/api/chat', model='qwen3-vl:4b-instruct',
                 timeout=30, max_edge=1024, max_tokens=1200
@@ -1900,7 +1900,7 @@ class Recovery431RegressionTests(unittest.TestCase):
                 ]
                 return {'rows': rows_response}, 1.0, crop.size
             return {'text': '2) Verified by fallback', 'confidence': 85}, 1.0, crop.size
-        with patch('processor._qwen_call', side_effect=fake_qwen):
+        with patch.dict(os.environ, {'QWEN_OCR_ROW_BATCH_SIZE': '2'}), patch('processor._qwen_call', side_effect=fake_qwen):
             lines, diagnostics = processor._run_handwritten_block_ocr(
                 image, [], url='http://ollama.test/api/chat', model='qwen3-vl:4b-instruct',
                 timeout=30, max_edge=1024, max_tokens=1200
@@ -1928,7 +1928,7 @@ class Recovery431RegressionTests(unittest.TestCase):
                 PILImage.fromarray(canvas), [], url='http://ollama.test/api/chat',
                 model='qwen3-vl:4b-instruct', timeout=30, max_edge=1024, max_tokens=1200
             )
-        self.assertEqual(call.call_count, 15)  # 5 paired failures + 10 per-row quality fallbacks
+        self.assertEqual(call.call_count, 10)  # one request per dense-list row
         self.assertEqual(len(lines), 10)
         self.assertTrue(all(line['text'] == '?' for line in lines))
         self.assertTrue(all(line['geometry_exclude'] for line in lines))
@@ -1964,7 +1964,7 @@ class Recovery431RegressionTests(unittest.TestCase):
                     *[({'text': f'{i}) KCL + pump / line (0405)', 'confidence': 70}, 1.0, (768, 60)) for i in range(1, 11)]
                 ]) as call:
                     annotations, status = processor._qwen_annotations(str(source), 980, 490)
-            self.assertEqual(call.call_count, 16)  # 1 full-page OCR + 5 paired + 10 row fallbacks
+            self.assertEqual(call.call_count, 11)  # one full-page request and ten isolated rows
             self.assertEqual(status['block_passes'], 1)
             self.assertEqual(status['block_annotations'], 10)
             self.assertEqual(len([a for a in annotations if a['source'] == 'qwen3-vl-block']), 10)
@@ -2008,41 +2008,10 @@ class Recovery431RegressionTests(unittest.TestCase):
                 model='qwen3-vl:4b-instruct', timeout=30, max_edge=1024, max_tokens=1200
             )
         self.assertEqual(len(lines), 10)
-        self.assertEqual(call.call_count, 15)  # 5 paired attempts + 10 quality fallbacks
+        self.assertEqual(call.call_count, 10)  # one request per dense-list row
         self.assertEqual(diagnostics[0]['detection_source'], 'source-ink-multiline-block')
         self.assertGreaterEqual(diagnostics[0]['row_peaks'], 4)
         self.assertEqual(diagnostics[0]['strategy'], 'numbered-left-margin-row-crops')
-
-    def test_repeated_numbers_in_paired_ocr_trigger_individual_reads(self):
-        from PIL import Image
-        image = Image.new('RGB', (300, 100), 'white')
-        rows = [
-            {'row': 1, 'x': 20, 'w': 220, 'y': 10, 'h': 25, 'center_y': 22},
-            {'row': 2, 'x': 20, 'w': 220, 'y': 40, 'h': 25, 'center_y': 52},
-        ]
-        duplicate = {'text': '1) Первая строка', 'confidence': 95}
-        responses = iter([
-            {'rows': [duplicate, duplicate]},
-            duplicate,
-            {'text': '2) Вторая строка', 'confidence': 90},
-        ])
-
-        def fake_qwen(crop, prompt, **kwargs):
-            return next(responses), 1.0, crop.size
-
-        with patch.dict(os.environ, {'QWEN_OCR_ROW_BATCH_SIZE': '2'}), patch(
-            'processor._qwen_call', side_effect=fake_qwen
-        ) as call:
-            annotations, diagnostics = processor._run_numbered_row_ocr(
-                image, {}, rows, url='http://ollama.test/api/chat',
-                model='qwen3-vl:4b-instruct', timeout=30, max_edge=1024, max_tokens=1200,
-            )
-        self.assertEqual(call.call_count, 3)
-        self.assertEqual([item['text'] for item in annotations], [
-            '1) Первая строка', '2) Вторая строка',
-        ])
-        self.assertEqual(diagnostics['row_batch_diagnostics'][0]['fallback_reason'],
-                         'paired_item_numbers_conflict')
 
     def test_three_row_numeric_table_keeps_each_cell_at_source_coordinates(self):
         from PIL import Image as PILImage
