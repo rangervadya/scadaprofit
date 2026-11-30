@@ -392,6 +392,10 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     junctions.push({ id: safeId(`junction_${nodeId}`, 'junction'), x, y, pipeIds: connected });
   }
 
+  const diagnostics = graph?.ocr?.qwen?.block_diagnostics;
+  const listBoxes = Array.isArray(diagnostics) ? diagnostics
+    .filter(block => block?.strategy === 'numbered-left-margin-row-crops' && block.bbox)
+    .map(block => block.bbox) : [];
   const labels = [];
   const seenLabelIds = new Set();
   const addLabel = (raw, fallbackId) => {
@@ -405,9 +409,13 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const labelId = String(raw?.id || fallbackId || `ocr_${labels.length + 1}`);
     if (seenLabelIds.has(labelId)) return;
     const uncertainText = /\\[A-Za-z]+|[?<>]/.test(textValue);
+    const cx = bbox.x + bbox.w / 2;
+    const cy = bbox.y + bbox.h / 2;
+    const listFragment = ['qwen3-vl', 'tesseract', 'tesseract-tile'].includes(raw.source)
+      && listBoxes.some(box => cx >= box.x && cx < box.x + box.w && cy >= box.y && cy < box.y + box.h);
     const unassignedNote = raw.source === 'qwen3-vl-block' && !raw.targetId;
     seenLabelIds.add(labelId);
-    labels.push({ id: safeId(labelId, 'ocr'), text: textValue, x, y, size: Math.min(height * (noteRow ? 0.65 : 1), 24), rotation: 0, anchor: noteRow ? 'start' : 'middle', reviewOnly: unassignedNote || uncertainText || raw.state === 'review' || raw.verified === false || raw.include === false });
+    labels.push({ id: safeId(labelId, 'ocr'), text: textValue, x, y, size: Math.min(height * (noteRow ? 0.65 : 1), 24), rotation: 0, anchor: noteRow ? 'start' : 'middle', reviewOnly: listFragment || unassignedNote || uncertainText || raw.state === 'review' || raw.verified === false || raw.include === false });
   };
   const sourceLabels = Array.isArray(documentModel.labels) ? documentModel.labels : [];
   if (sourceLabels.length) sourceLabels.forEach((label, index) => addLabel(label, `ocr_${index + 1}`));
@@ -447,7 +455,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     symbols.push({
       id: safeId(raw.id, `symbol_${symbols.length + 1}`),
       type: isClassified ? rawType : automatic ? suggested : 'unknown', x, y, rotation: num(raw.rotation, 0), label: '', scale: 1,
-      reviewOnly: !isClassified && !automatic, reviewReason: automatic ? 'Тип выбран автоматически по совпадению с шаблоном.' : isClassified ? '' : `Не классифицированный знак (${text(raw.visualClass, 60)}). Выберите тип по оригинальному эскизу.`,
+      reviewOnly: !isClassified, reviewReason: automatic ? 'Тип предложен по шаблону. Подтвердите по эскизу.' : isClassified ? '' : `Не классифицированный знак (${text(raw.visualClass, 60)}). Выберите тип по оригинальному эскизу.`,
       confidence: Math.max(0, Math.min(1, num(automatic ? best.score : raw.confidence, 0)))
     });
   }

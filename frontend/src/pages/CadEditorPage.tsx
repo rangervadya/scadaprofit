@@ -984,6 +984,15 @@ export function CadEditorPage() {
                   ))}
                 </select>
               </Field>
+              {selectedSymbol.reviewOnly && selectedSymbol.type !== 'unknown' && (
+                <Button size="sm" onClick={() => patch((current) => ({
+                  ...current,
+                  symbols: current.symbols.map((item) => item.id === selectedSymbol.id
+                    ? { ...item, reviewOnly: false, reviewReason: '' } : item),
+                }))}>
+                  Подтвердить символ для экспорта
+                </Button>
+              )}
               <Field label="Подпись">
                 <input
                   className="input input--sm"
