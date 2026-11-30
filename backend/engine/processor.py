@@ -880,6 +880,7 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
         box = row_box(row)
         left, top, right, bottom = box
         crop = image.crop((left, top, right, bottom)).convert('RGB')
+        color_crop = crop
         if dense_list:
             # The red channel separates blue handwriting from the light paper.
             # Keep the crop geometry intact for back-projecting any cell boxes.
@@ -928,8 +929,31 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
                 diagnostics=diag, format_schema=schema
             )
             if dense_list and any(key in parsed for key in ('position', 'designation', 'code')):
-                diag['fields'] = {key: parsed.get(key) for key in ('position', 'designation', 'code')}
-                parsed = {**parsed, 'text': _format_numbered_ocr_row(parsed)}
+                fields = {key: parsed.get(key) for key in ('position', 'designation', 'code')}
+                if '?' in _format_numbered_ocr_row(fields) and _analysis_has_qwen_budget(row_timeout, 0, 90):
+                    retry_diag: dict[str, Any] = {}
+                    diag['color_retry'] = retry_diag
+                    try:
+                        reread, _, _ = _qwen_call(
+                            color_crop.resize(crop.size, Image.Resampling.LANCZOS),
+                            prompt + ' Перепроверь только видимые буквы и цифры. ',
+                            url=url, model=model, timeout=row_timeout,
+                            max_edge=max_edge, num_predict=max(128, min(320, int(max_tokens))),
+                            diagnostics=retry_diag, format_schema=schema,
+                        )
+                        for key, value in fields.copy().items():
+                            candidate = reread.get(key)
+                            current = str(value or '').strip()
+                            replacement = str(candidate or '').strip()
+                            if not current or current in ('?', '[?]'):
+                                fields[key] = candidate
+                            elif key == 'code' and '?' in current and len(current) == len(replacement) and replacement.isascii() and replacement.isdigit():
+                                if all(a == '?' or a == b for a, b in zip(current, replacement)):
+                                    fields[key] = candidate
+                    except Exception as error:
+                        retry_diag['error'] = str(error)[:180]
+                diag['fields'] = fields
+                parsed = {**parsed, 'text': _format_numbered_ocr_row(fields)}
             diag['sent_size'] = list(sent_size)
             _row_text, row_confidence, row_verified = normalize(parsed)
             cell_results = make_cell_results(

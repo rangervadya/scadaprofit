@@ -109,10 +109,22 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       if (lineCandidate || ambiguousRouteCandidate) candidateComponentIds.add(String(component.id));
     }
   }
+  const diagnostics = graph?.ocr?.qwen?.block_diagnostics;
+  const listBoxes = Array.isArray(diagnostics) ? diagnostics
+    .filter(block => block?.strategy === 'numbered-left-margin-row-crops' && block.bbox)
+    .map(block => block.bbox) : [];
+  const numberedListBoxes = Array.isArray(diagnostics) ? diagnostics
+    .filter(block => block?.strategy === 'numbered-left-margin-row-crops'
+      && block.rows_detected >= 8 && block.bbox)
+    .map(block => block.bbox) : [];
+  const isListStroke = edge => Array.isArray(edge.geometry) && edge.geometry.length >= 2
+    && edge.source !== 'manual' && numberedListBoxes.some(box => edge.geometry.every(point =>
+      Array.isArray(point) && point[0] > box.x && point[0] < box.x + box.w
+      && point[1] > box.y && point[1] < box.y + box.h));
   const selectedEdges = rawEdges.filter(edge => {
     if (!edge) return false;
     if (edge.source === 'manual' && edge.detector === 'MANUAL') return true;
-    if (edge.cad_include !== true) return false;
+    if (edge.cad_include !== true || isListStroke(edge)) return false;
     if (modelPipes.get(String(edge.id))?.state === 'primary') return true;
     if (hasComponentModel) return candidateComponentIds.has(String(edge.component_id ?? ''));
     return edge.component_role !== 'ambiguous' && (!hasTopologyHints || edge.topology_network_candidate === true);
@@ -316,7 +328,9 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   const geometryLength = points => points.slice(1).reduce((sum, point, index) => sum + distance2d(points[index], point), 0);
   const reviewEdges = hasComponentModel
     ? rawEdges.filter(edge => {
-        if (!edge || edge.cad_include === true) return false;
+        if (!edge) return false;
+        if (isListStroke(edge)) return true;
+        if (edge.cad_include === true) return false;
         const componentId = String(edge.component_id ?? '');
         if (!candidateComponentIds.has(componentId)) return false;
         const component = componentById.get(componentId);
@@ -338,7 +352,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
           (Math.min(...ys) < margin || Math.max(...ys) > height - margin));
         return !nearPageFrame;
       })
-    : rawEdges.filter(edge => edge?.cad_include === true && (
+    : rawEdges.filter(edge => edge?.cad_include === true && (isListStroke(edge) ||
         edge.component_role === 'ambiguous' ||
         (hasTopologyHints && edge.component_role !== 'ambiguous' && edge.topology_network_candidate !== true)
       ));
@@ -355,7 +369,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     pipes.push({
       id: pipeId, name: '', diameter: '', kind: 'pipe', points,
       visible: true, reviewOnly: true,
-      reviewReason: edge.component_role === 'ambiguous'
+      reviewReason: isListStroke(edge) ? 'Штрих внутри нумерованного списка. Сверьте по подложке.' : edge.component_role === 'ambiguous'
         ? 'Автоматически выделенный неоднозначный штрих. Проверьте по исходной фотографии.'
         : 'Линия не включена анализатором в подтверждённую топологическую сеть. Проверьте и при необходимости подтвердите вручную.'
     });
@@ -395,10 +409,6 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     junctions.push({ id: safeId(`junction_${nodeId}`, 'junction'), x, y, pipeIds: connected });
   }
 
-  const diagnostics = graph?.ocr?.qwen?.block_diagnostics;
-  const listBoxes = Array.isArray(diagnostics) ? diagnostics
-    .filter(block => block?.strategy === 'numbered-left-margin-row-crops' && block.bbox)
-    .map(block => block.bbox) : [];
   const labels = [];
   const seenLabelIds = new Set();
   const addLabel = (raw, fallbackId) => {
