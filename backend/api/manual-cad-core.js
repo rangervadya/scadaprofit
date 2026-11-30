@@ -113,14 +113,10 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   const listBoxes = Array.isArray(diagnostics) ? diagnostics
     .filter(block => block?.strategy === 'numbered-left-margin-row-crops' && block.bbox)
     .map(block => block.bbox) : [];
-  const numberedListBoxes = Array.isArray(diagnostics) ? diagnostics
-    .filter(block => block?.strategy === 'numbered-left-margin-row-crops'
-      && block.rows_detected >= 8 && block.bbox)
-    .map(block => block.bbox) : [];
   const isListStroke = edge => Array.isArray(edge.geometry) && edge.geometry.length >= 2
-    && edge.source !== 'manual' && numberedListBoxes.some(box => edge.geometry.every(point =>
-      Array.isArray(point) && point[0] > box.x && point[0] < box.x + box.w
-      && point[1] > box.y && point[1] < box.y + box.h));
+    && edge.source !== 'manual' && listBoxes.some(box => edge.geometry.every(point =>
+      Array.isArray(point) && point[0] >= box.x && point[0] <= box.x + box.w
+      && point[1] >= box.y && point[1] <= box.y + box.h));
   const headerLabels = (Array.isArray(graph?.annotations) ? graph.annotations : [])
     .filter(label => label?.bbox && label.bbox.y < height * 0.075 && /[A-Za-zА-Яа-я]/.test(label.text || ''));
   const isHeaderStroke = edge => edge.source !== 'manual' && Array.isArray(edge.geometry)
@@ -338,7 +334,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   const reviewEdges = hasComponentModel
     ? rawEdges.filter(edge => {
         if (!edge) return false;
-        if (isTextAreaStroke(edge)) return true;
+        if (isTextAreaStroke(edge)) return false;
         if (edge.cad_include === true) return false;
         const componentId = String(edge.component_id ?? '');
         if (!candidateComponentIds.has(componentId)) return false;
@@ -361,7 +357,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
           (Math.min(...ys) < margin || Math.max(...ys) > height - margin));
         return !nearPageFrame;
       })
-    : rawEdges.filter(edge => edge?.cad_include === true && (isTextAreaStroke(edge) ||
+    : rawEdges.filter(edge => edge?.cad_include === true && !isTextAreaStroke(edge) && (
         edge.component_role === 'ambiguous' ||
         (hasTopologyHints && edge.component_role !== 'ambiguous' && edge.topology_network_candidate !== true)
       ));
@@ -378,7 +374,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     pipes.push({
       id: pipeId, name: '', diameter: '', kind: 'pipe', points,
       visible: true, reviewOnly: true,
-      reviewReason: isTextAreaStroke(edge) ? 'Штрих рядом с текстом схемы. Сверьте по подложке.' : edge.component_role === 'ambiguous'
+      reviewReason: edge.component_role === 'ambiguous'
         ? 'Автоматически выделенный неоднозначный штрих. Проверьте по исходной фотографии.'
         : 'Линия не включена анализатором в подтверждённую топологическую сеть. Проверьте и при необходимости подтвердите вручную.'
     });
@@ -394,6 +390,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       .map(raw => Array.isArray(raw) && raw.length >= 2 ? [num(raw[0], NaN), num(raw[1], NaN)] : null)
       .filter(raw => raw && raw.every(Number.isFinite));
     if (points.length < 2) continue;
+    if (isTextAreaStroke({ geometry: points })) continue;
     const shape = JSON.stringify(points);
     const reverseShape = JSON.stringify([...points].reverse());
     if (seenSemanticGeometry.has(shape) || seenSemanticGeometry.has(reverseShape)) continue;
@@ -413,6 +410,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     if (!(candidate?.ink_support >= 0.7) || candidate.points?.length !== 2) continue;
     const points = candidate.points;
     if (!points.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) continue;
+    if (isTextAreaStroke({ geometry: points })) continue;
     const existing = pipes.some(pipe => {
       const start = pipe.points[0], end = pipe.points.at(-1);
       return (distance2d(start, points[0]) <= 8 && distance2d(end, points[1]) <= 8)
