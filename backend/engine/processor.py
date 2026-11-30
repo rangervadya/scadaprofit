@@ -2372,15 +2372,14 @@ def _qwen_semantic_routes(image_path: str, original_width: int, original_height:
                 sent_width, sent_height = max(1, round(crop.width * sent_scale)), max(1, round(crop.height * sent_scale))
                 tile_index = row * grid + col + 1
                 prompt = (
-                    'На фото фрагмент рукописной схемы. Верни оси только тех участков трубы, где виден штрих. '
-                    'На каждый непрерывный штрих верни одну полилинию. При видимом разрыве закончи её. Следующую начни там, где штрих снова виден. '
-                    'Вершины ставь на штрихе: начало, повороты, конец. '
-                    'Пропускай текст, цифры, размерные засечки, стрелки, условные знаки и рамку листа. '
-                    'Не соединяй неоднозначные пересечения. Если назначение штриха неясно, пропусти его. '
-                    'Если подходящих линий нет, верни пустой массив routes. '
+                    'Найди на фрагменте длинные прямые штрихи, из которых нарисована основная трасса схемы. '
+                    'Для каждого видимого прямого участка укажи два конца. Можно вернуть один уверенно видимый участок, даже если продолжение трубы неясно. '
+                    'На повороте закончи один отрезок и начни другой. При разрыве штриха оставь разрыв. '
+                    'Игнорируй надписи, короткие засечки, условные знаки и рамку листа. '
+                    'Пустой routes допустим, если на фрагменте нет ни одного видимого участка трассы. '
                     f'Координаты — пиксели изображения {sent_width}x{sent_height}; начало (0,0) слева сверху. '
-                    'Каждый routes[i].points — упорядоченный список из 2..64 видимых точек одной '
-                    'непрерывной полилинии [[x1,y1],[x2,y2],...]. Максимум 64 полилинии. '
+                    'Каждый routes[i].points содержит два конца одного видимого отрезка [[x1,y1],[x2,y2]]. '
+                    'Сначала перечисли самые длинные видимые отрезки. Максимум 64 отрезка. '
                     f'ВАЖНО: каждая координата ОБЯЗАНА находиться внутри изображения: 0<=x<{sent_width}, 0<=y<{sent_height}. '
                     'Не используй координаты исходного листа, миллиметры, проценты или координаты больше размера фрагмента. '
                     'Если путь нельзя уверенно описать координатами внутри этих границ, не возвращай его. '
@@ -2406,7 +2405,7 @@ def _qwen_semantic_routes(image_path: str, original_width: int, original_height:
                     'coordinate_contract': 'normalized-0-1000' if normalized else 'pixel coordinates strictly inside sent_image; out-of-bounds route is rejected',
                 }
                 checkpoint_settings = {
-                    'prompt_version': 7,
+                    'prompt_version': 8,
                     'coordinate_contract': 'normalized-0-1000' if normalized else 'strict-sent-image-bounds-v1',
                     'model': model, 'grid': grid,
                     'core': [core_left, core_top, core_right, core_bottom],
@@ -2602,7 +2601,7 @@ def _qwen_semantic_routes(image_path: str, original_width: int, original_height:
                     diag['attempts'] = int(diag.get('attempts', 1) or 1)
                 tile_diagnostics.append(diag)
                 if diag.get('tile_status') == 'ok':
-                    _progress('PIPE', f'Tile {tile_index}/{total_tiles} completed; routes={diag.get("accepted_routes", 0)}')
+                    _progress('PIPE', f'Tile {tile_index}/{total_tiles} completed; routes={diag.get("accepted_routes", 0)}; raw_routes={diag.get("raw_routes", 0)}')
                     if tile_oob_count:
                         _progress('PIPE', f'Tile {tile_index}: rejected {tile_oob_count} route(s) with coordinates outside sent image {sent_width}x{sent_height}')
                 else:
