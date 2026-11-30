@@ -149,7 +149,7 @@ export function CadEditorPage() {
   const [showSource, setShowSource] = useState(false);
   const [decodedSource, setDecodedSource] = useState<string | null>(null);
   const [showGrid, setShowGrid] = useState(false);
-  const [showReviewLabels, setShowReviewLabels] = useState(false);
+  const [showReviewLabels, setShowReviewLabels] = useState(true);
   const loadToken = useRef(0);
   const sourceUrl = project?.sourceUrl;
   const sourceVersion = project?.updatedAt;
