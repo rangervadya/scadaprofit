@@ -855,20 +855,19 @@
   background: #fff;
   position: sticky;
   top: calc(var(--topbar-height) + 14px);
-  max-height: calc(100vh - var(--topbar-height) - 32px);
-  overflow-y: auto;
 }
 .cad-canvas-wrap {
   position: relative;
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: #eef1f6;
-  overflow: auto;
-  max-height: calc(100vh - var(--topbar-height) - 120px);
+  overflow: hidden;
+  overflow: clip;
 }
 .cad-canvas {
   display: block;
   background: #fff;
+  min-height: max(960px, 100vh);
   touch-action: none;
 }
 .cad-canvas--grab {

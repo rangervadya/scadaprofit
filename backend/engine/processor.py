@@ -946,6 +946,8 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
                 result = cell_results
             else:
                 result = [make_result(row, box, parsed, diag=diag, fallback=True)]
+                if 'fields' in diag:
+                    result[0]['ocr_fields'] = diag['fields']
         except Exception as error:
             diag['error'] = (str(error).strip() or error.__class__.__name__)[:180]
             diag['confidence'] = 0.0
@@ -1294,6 +1296,16 @@ def _run_handwritten_block_ocr(original: Image.Image, seed_items: list[dict[str,
             rows_by_index: dict[int, list[dict[str, Any]]] = {}
             for item in row_results:
                 rows_by_index.setdefault(item['row_index'], []).append(item)
+            positions: dict[str, int] = {}
+            for item in row_results:
+                position = str(item.get('ocr_fields', {}).get('position') or '').strip()
+                if re.fullmatch(r'[0-9]{1,2}', position):
+                    positions[position] = positions.get(position, 0) + 1
+            for item in row_results:
+                fields = item.get('ocr_fields')
+                if fields and positions.get(str(fields.get('position') or '').strip(), 0) > 1:
+                    item['text'] = _format_numbered_ocr_row({**fields, 'position': None})
+                    item['verified'] = item['include'] = False
             for cells in rows_by_index.values():
                 cells.sort(key=lambda item: item['bbox']['x'])
                 if len(cells) > 1 and all(

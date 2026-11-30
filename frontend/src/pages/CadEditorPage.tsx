@@ -149,6 +149,7 @@ export function CadEditorPage() {
   const [showSource, setShowSource] = useState(false);
   const [decodedSource, setDecodedSource] = useState<string | null>(null);
   const [showGrid, setShowGrid] = useState(false);
+  const [showReviewPipes, setShowReviewPipes] = useState(false);
   const [showReviewLabels, setShowReviewLabels] = useState(true);
   const loadToken = useRef(0);
   const sourceUrl = project?.sourceUrl;
@@ -267,9 +268,9 @@ export function CadEditorPage() {
   const pointFromEvent = (event: React.PointerEvent | React.MouseEvent): { x: number; y: number } | null => {
     const svg = svgRef.current;
     if (!svg) return null;
-    const rect = svg.getBoundingClientRect();
-    const x = viewOrigin.x + ((event.clientX - rect.left) / rect.width) * (project?.width || 1600);
-    const y = viewOrigin.y + ((event.clientY - rect.top) / rect.height) * (project?.height || 1000);
+    const matrix = svg.getScreenCTM();
+    if (!matrix) return null;
+    const { x, y } = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
     return {
       x: Math.max(0, Math.min(project?.width || 1600, round(x))),
       y: Math.max(0, Math.min(project?.height || 1000, round(y))),
@@ -364,10 +365,11 @@ export function CadEditorPage() {
   const onPointerMove = (event: React.PointerEvent<SVGSVGElement>) => {
     const pan = panRef.current;
     if (pan?.pointerId === event.pointerId && project) {
-      const rect = event.currentTarget.getBoundingClientRect();
+      const matrix = event.currentTarget.getScreenCTM();
+      if (!matrix) return;
       setViewOrigin({
-        x: pan.origin.x - (event.clientX - pan.x) * project.width / rect.width,
-        y: pan.origin.y - (event.clientY - pan.y) * project.height / rect.height,
+        x: pan.origin.x - (event.clientX - pan.x) / matrix.a,
+        y: pan.origin.y - (event.clientY - pan.y) / matrix.d,
       });
       return;
     }
@@ -654,6 +656,10 @@ export function CadEditorPage() {
             <span>Сетка</span>
           </label>
           <label className="check">
+            <input type="checkbox" checked={showReviewPipes} onChange={(event) => setShowReviewPipes(event.target.checked)} />
+            <span>Линии на проверке</span>
+          </label>
+          <label className="check">
             <input type="checkbox" checked={showReviewLabels} onChange={(event) => setShowReviewLabels(event.target.checked)} />
             <span>Подписи на проверке ({project.labels.filter((label) => label.reviewOnly).length})</span>
           </label>
@@ -759,7 +765,7 @@ export function CadEditorPage() {
                 />
               ) : null}
 
-              {project.pipes.map((pipe) => (
+              {project.pipes.filter((pipe) => showReviewPipes || !pipe.reviewOnly || selection?.id === pipe.id).map((pipe) => (
                 <g key={pipe.id} onPointerDown={(event) => startDrag(event, 'pipe', pipe.id, pipe)}>
                   <polyline points={pipe.points.map((point) => point.join(',')).join(' ')} fill="none" stroke="transparent" strokeWidth="9" />
                   <polyline

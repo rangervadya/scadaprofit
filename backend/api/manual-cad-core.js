@@ -264,9 +264,12 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const unverifiedSketchRoute = hasComponentModel && !routeHasManualEdge && routeEdges.some(edge => edge.topology_network_candidate !== true);
     const topologyNeedsReview = hasTopologyHints && !routeHasTopologySupport && !routeHasManualEdge;
     const modelPrimary = routeEdges.every(edge => modelPipes.get(String(edge.id))?.state === 'primary');
-    const reviewOnly = shortIsolated || (!modelPrimary && (topologyNeedsReview || unverifiedSketchRoute || containsAmbiguousComponent));
-    const reviewReason = shortIsolated
-      ? 'Короткий изолированный штрих: подтвердите, что это участок газопровода.'
+    const hasTerminal = routeNodeIds.some(nodeId => (adjacency.get(nodeId) || []).length === 1);
+    const shortSpur = hasComponentModel && !routeHasManualEdge && hasBranchNode && hasTerminal
+      && routeLength < Math.min(40, Math.min(width, height) * 0.038);
+    const reviewOnly = shortIsolated || shortSpur || (!modelPrimary && (topologyNeedsReview || unverifiedSketchRoute || containsAmbiguousComponent));
+    const reviewReason = shortIsolated || shortSpur
+      ? 'Короткий штрих: подтвердите, что это участок газопровода.'
       : reviewOnly ? 'Кандидат маршрута из эскиза слесаря. Проверьте повороты, ответвления, разрывы и назначение перед включением в чистовой лист.' : '';
     pipes.push({
       id: pipeId,
