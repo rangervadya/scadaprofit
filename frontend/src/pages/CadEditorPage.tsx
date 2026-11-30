@@ -481,8 +481,8 @@ export function CadEditorPage() {
   const selectedDimension =
     selection?.type === 'dimension' ? project?.dimensions.find((item) => item.id === selection.id) : null;
 
-  const canvasWidth = project ? Math.round(project.width * zoom) : 0;
-  const canvasHeight = project ? Math.round(project.height * zoom) : 0;
+  const viewWidth = project ? project.width / zoom : 0;
+  const viewHeight = project ? project.height / zoom : 0;
 
   const counts = useMemo(
     () =>
@@ -689,7 +689,7 @@ export function CadEditorPage() {
               onClick={() => setZoom((value) => Math.max(0.4, Math.round((value - 0.15) * 100) / 100))}
             />
             <Badge plain>{Math.round(zoom * 100)}%</Badge>
-            <Button size="sm" variant="ghost" onClick={() => setViewOrigin({ x: 0, y: 0 })}>По центру</Button>
+            <Button size="sm" variant="ghost" onClick={() => { setZoom(1); setViewOrigin({ x: 0, y: 0 }); }}>Вписать</Button>
             <Button
               size="sm"
               variant="ghost"
@@ -735,9 +735,7 @@ export function CadEditorPage() {
             <svg
               ref={svgRef}
               className={`cad-canvas ${panning ? 'cad-canvas--panning' : tool === 'pan' ? 'cad-canvas--grab' : ''}`}
-              width={canvasWidth}
-              height={canvasHeight}
-              viewBox={`${viewOrigin.x} ${viewOrigin.y} ${project.width} ${project.height}`}
+              viewBox={`${viewOrigin.x + (project.width - viewWidth) / 2} ${viewOrigin.y + (project.height - viewHeight) / 2} ${viewWidth} ${viewHeight}`}
               onPointerDown={onPointerDown}
               onPointerMove={onPointerMove}
               onPointerUp={endDrag}
