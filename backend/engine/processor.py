@@ -948,11 +948,8 @@ def _run_numbered_row_ocr(image: Image.Image, block: dict[str, Any], rows: list[
                 'в отправленном изображении пары строк: [x1,y1,x2,y2], начало координат слева сверху. '
                 'Не добавляй cells для обычного предложения или списка без колонок. Поле text всей строки '
                 'всё равно обязательно оставь как резервную расшифровку. Верни ровно два объекта '
-                'в массиве rows в том же порядке сверху вниз: '
-                '{"rows":[{"text":"1) 1 2 3 4","confidence":75,"cells":['
-                '{"text":"1)","bbox":[12,8,26,28],"confidence":80},'
-                '{"text":"1","bbox":[48,8,58,28],"confidence":80}]},'
-                '{"text":"2) 5 6 7 8","confidence":75}]}. '
+                'в массиве rows в том же порядке сверху вниз. Каждый объект содержит text и confidence. '
+                'Переписывай только видимые символы с соответствующей строки изображения. '
                 'confidence — число 0..100, не завышай уверенность. Только JSON.'
             )
             batch_diag.update({'input_size': list(crop.size), 'request_mode': 'paired_rows', 'crop_upscale': round(float(scale), 6)})
@@ -2537,6 +2534,58 @@ def _boxes_overlap(a: dict[str, Any], b: dict[str, Any]) -> float:
     return intersection / union if union > 0 else 0.0
 
 
+def _read_rotated_dimensions(gray, pytesseract, output_type, existing, list_boxes):
+    """Read inclined numeric dimensions and map their boxes to the source page."""
+    height, width = gray.shape
+    center = (width / 2, height / 2)
+    candidates = []
+    for angle in (-60, -35, 35, 60):
+        transform = cv2.getRotationMatrix2D(center, angle, 1)
+        cosine, sine = abs(transform[0, 0]), abs(transform[0, 1])
+        out_w = math.ceil(width * cosine + height * sine)
+        out_h = math.ceil(width * sine + height * cosine)
+        transform[:, 2] += ((out_w - width) / 2, (out_h - height) / 2)
+        rotated = cv2.warpAffine(gray, transform, (out_w, out_h), borderValue=255)
+        try:
+            data = pytesseract.image_to_data(
+                Image.fromarray(rotated), lang='eng', config='--oem 1 --psm 11',
+                output_type=output_type, timeout=5,
+            )
+        except RuntimeError:
+            continue
+        inverse = cv2.invertAffineTransform(transform)
+        for i, raw in enumerate(data['text']):
+            value = str(raw).strip()
+            if not re.fullmatch(r'[1-9][0-9]{2,4}', value) or float(data['conf'][i]) < 70:
+                continue
+            x, y, w, h = (int(data[key][i]) for key in ('left', 'top', 'width', 'height'))
+            if w < 10 or h < 6 or w < h * 1.3:
+                continue
+            corners = np.array([[x, y, 1], [x+w, y, 1], [x, y+h, 1], [x+w, y+h, 1]])
+            mapped = corners @ inverse.T
+            x0, y0 = mapped.min(axis=0)
+            x1, y1 = mapped.max(axis=0)
+            if x0 < 0 or y0 < 0 or x1 >= width or y1 >= height:
+                continue
+            cx, cy = (x0+x1)/2, (y0+y1)/2
+            if any(b['x'] <= cx <= b['x'] + b['w'] and b['y'] <= cy <= b['y'] + b['h']
+                   for b in list_boxes):
+                continue
+            box = {'x': x0, 'y': y0, 'w': x1-x0, 'h': y1-y0}
+            candidates.append({
+                'text': value, 'confidence': float(data['conf'][i]), 'bbox': box,
+                'verified': False, 'include': False, 'geometry_exclude': False,
+                'source': 'tesseract',
+            })
+    kept = []
+    for item in sorted(candidates, key=lambda item: -item['confidence']):
+        if any(_boxes_overlap(item['bbox'], old.get('bbox') or {}) >= 0.35
+               for old in [*existing, *kept]):
+            continue
+        kept.append(item)
+    return kept
+
+
 def ocr_annotations(image_path: str, gray: np.ndarray, checkpoint_dir: str | Path | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run local Qwen OCR first and Tesseract as a complementary local OCR channel.
 
@@ -2613,6 +2662,16 @@ def ocr_annotations(image_path: str, gray: np.ndarray, checkpoint_dir: str | Pat
     except Exception as error:
         tesseract_error = str(error)[:180]
         _progress('OCR', f'Tesseract OCR unavailable: {tesseract_error}')
+
+    if tesseract_error is None and min(gray.shape) >= 320 and int(gray.min()) < 220:
+        list_boxes = [block['bbox'] for block in qwen_status.get('block_diagnostics', [])
+                      if block.get('strategy') == 'numbered-left-margin-row-crops' and block.get('bbox')]
+        try:
+            tesseract_items.extend(_read_rotated_dimensions(
+                gray, pytesseract, Output.DICT, qwen_items + tesseract_items, list_boxes,
+            ))
+        except Exception as error:
+            _progress('OCR', f'Rotated dimension OCR unavailable: {str(error)[:180]}')
 
     _progress('OCR', f'Tesseract OCR completed: annotations={len(tesseract_items)}')
     items = qwen_items + tesseract_items
