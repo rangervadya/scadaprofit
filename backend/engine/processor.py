@@ -2416,7 +2416,7 @@ def _qwen_semantic_routes(image_path: str, original_width: int, original_height:
                 }
                 checkpoint_signature = _tile_checkpoint_signature(image_sha256, 'pipe', tile_index, checkpoint_settings)
                 cached = _load_tile_checkpoint(checkpoint_dir, 'pipe', tile_index, checkpoint_signature)
-                if cached is not None:
+                if cached is not None and cached['items']:
                     cached_routes = cached['items']
                     result.extend(cached_routes)
                     diag = dict(cached['diagnostics'])
@@ -2589,7 +2589,8 @@ def _qwen_semantic_routes(image_path: str, original_width: int, original_height:
                     if tile_oob_examples:
                         diag['out_of_bounds_route_examples'] = tile_oob_examples
                     diag['tile_status'] = 'ok'
-                    _save_tile_checkpoint(checkpoint_dir, 'pipe', tile_index, checkpoint_signature, tile_routes, diag)
+                    if tile_routes:
+                        _save_tile_checkpoint(checkpoint_dir, 'pipe', tile_index, checkpoint_signature, tile_routes, diag)
                 except Exception as error:
                     del result[route_item_start:]
                     raw_count = tile_raw_before
@@ -5246,7 +5247,7 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
                block['bbox'] for block in ocr_status.get('qwen', {}).get('block_diagnostics', [])
                if block.get('strategy') == 'numbered-left-margin-row-crops' and block.get('bbox')
            ]),
-           "checkpointing":{"enabled":True,"directory":".checkpoints","resumeBehavior":"successful OCR/PIPE tiles are restored; failed tiles are retried on the next analysis run"},
+           "checkpointing":{"enabled":True,"directory":".checkpoints","resumeBehavior":"successful OCR tiles and PIPE tiles with accepted routes are restored; failed tiles and PIPE tiles without accepted routes are retried"},
            "exportPolicy":{"processingComplete":bool(processing_complete),"partialExports":"review-only-watermarked","referenceTrace":"editable-source-contours-not-semantic-pipes","centerlineTrace":"editable-open-source-ink-polylines-not-semantic-pipes","cadDraft":"structured-review-draft-until-engineering-validation","engineeringApprovalRequired":True},
            "image":{"width":w,"height":h},
            "documentModel":document_model,
