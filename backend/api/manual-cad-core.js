@@ -155,7 +155,11 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   const distance2d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
   for (let index = 0; index < selectedEdges.length; index += 1) {
     const edge = selectedEdges[index];
-    const points = (Array.isArray(edge.geometry) ? edge.geometry : [])
+    const preserveDetectedEnds = edge.auto_joined_gap === true
+      && edge.source !== 'manual' && edge.detector !== 'MANUAL'
+      && Array.isArray(edge.raw_geometry) && edge.raw_geometry.length >= 2;
+    const geometry = preserveDetectedEnds ? edge.raw_geometry : edge.geometry;
+    const points = (Array.isArray(geometry) ? geometry : [])
       .map(raw => Array.isArray(raw) && raw.length >= 2 ? [num(raw[0], NaN), num(raw[1], NaN)] : null)
       .filter(raw => raw && raw.every(Number.isFinite));
     if (points.length < 2) continue;
@@ -247,18 +251,14 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const routeNodeIds = [startNodeId];
     const routeEdges = [];
     while (edgeIndex != null && !usedEdges.has(edgeIndex)) {
-      usedEdges.add(edgeIndex);
       const record = edgeRecords[edgeIndex];
       const forward = record.fromId === currentNodeId;
       const oriented = forward ? record.points : [...record.points].reverse();
-      if (!routePoints.length) routePoints.push(...oriented.map(point => [...point]));
-      else {
-        const gap = distance2d(routePoints.at(-1), oriented[0]);
-        // Preserve the node topology while avoiding a visible hairline gap if
-        // neighboring detector segments have slightly different endpoints.
-        if (gap > 0.75) routePoints.push([...oriented[0]]);
-        routePoints.push(...oriented.slice(1).map(point => [...point]));
-      }
+      // A shared detector node can represent separated strokes. Leave the
+      // next edge available for its own route instead of exporting a bridge.
+      if (routePoints.length && distance2d(routePoints.at(-1), oriented[0]) > 0.75) break;
+      usedEdges.add(edgeIndex);
+      routePoints.push(...(routePoints.length ? oriented.slice(1) : oriented).map(point => [...point]));
       routeEdges.push(record.edge);
       const nextNodeId = forward ? record.toId : record.fromId;
       routeNodeIds.push(nextNodeId);
@@ -296,8 +296,11 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const hasTerminal = routeNodeIds.some(nodeId => (adjacency.get(nodeId) || []).length === 1);
     const shortSpur = hasComponentModel && !routeHasManualEdge && hasBranchNode && hasTerminal
       && routeLength < Math.min(40, Math.min(width, height) * 0.038);
-    const reviewOnly = shortIsolated || shortSpur || (!modelPrimary && (topologyNeedsReview || unverifiedSketchRoute || containsAmbiguousComponent));
-    const reviewReason = shortIsolated || shortSpur
+    const shortAmbiguousLoop = containsAmbiguousComponent && !routeHasManualEdge
+      && routeNodeIds[0] === routeNodeIds.at(-1)
+      && routeLength < Math.min(60, Math.min(width, height) * 0.065);
+    const reviewOnly = shortIsolated || shortSpur || shortAmbiguousLoop || (!modelPrimary && (topologyNeedsReview || unverifiedSketchRoute || containsAmbiguousComponent));
+    const reviewReason = shortIsolated || shortSpur || shortAmbiguousLoop
       ? 'Короткий штрих: подтвердите, что это участок газопровода.'
       : reviewOnly ? 'Кандидат маршрута из эскиза слесаря. Проверьте повороты, ответвления, разрывы и назначение перед включением в чистовой лист.' : '';
     pipes.push({
