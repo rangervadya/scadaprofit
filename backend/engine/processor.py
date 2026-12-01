@@ -3745,9 +3745,51 @@ def endpoint_clusters(segments: list[dict[str, Any]], radius: float = 4.5,
 
     return nodes, edges, component_summaries
 
+def _exclude_note_region_edges(edges, ocr_status, annotations, image_size):
+    """Keep strokes wholly inside recognized notes out of the pipe layer."""
+    width, height = image_size
+    blocks = (ocr_status.get('qwen') or {}).get('block_diagnostics') or []
+    note_boxes = [
+        block['bbox'] for block in blocks
+        if block.get('strategy') == 'numbered-left-margin-row-crops' and block.get('bbox')
+    ]
+    header_boxes = [
+        item['bbox'] for item in annotations
+        if item.get('bbox') and item['bbox']['x'] > width * 0.8
+        and item['bbox']['y'] < height * 0.075
+        and re.search(r'[A-Za-zА-Яа-яЁё]', item.get('text') or '')
+    ]
+    removed = 0
+    for edge in edges:
+        if not edge.get('cad_include') or edge.get('source') == 'manual':
+            continue
+        points = edge.get('geometry') or []
+        if len(points) < 2:
+            continue
+        in_note = any(
+            all(box['x'] <= x <= box['x'] + box['w'] and box['y'] <= y <= box['y'] + box['h']
+                for x, y in points)
+            for box in note_boxes
+        )
+        in_header = (
+            all(x > width * 0.8 and 0 <= y < height * 0.075 for x, y in points)
+            and any(
+                any(box['x'] - 36 <= x <= box['x'] + box['w'] + 36
+                    and box['y'] - 24 <= y <= box['y'] + box['h'] + 24 for x, y in points)
+                for box in header_boxes
+            )
+        )
+        if in_note or in_header:
+            edge['cad_include'] = False
+            edge['cad_reason'] = 'note-region-review'
+            removed += 1
+    return removed
+
+
 def select_primary_cad_edges(nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
                              min_dimension: int, image_size: tuple[int, int] | None = None,
-                             *, ink: np.ndarray | None = None, text_mask: np.ndarray | None = None) -> dict[str, Any]:
+                             *, ink: np.ndarray | None = None, text_mask: np.ndarray | None = None,
+                             ocr_status=None, annotations=()) -> dict[str, Any]:
     """Select coherent route paths for the clean CAD sheet.
 
     The detector graph deliberately keeps every reviewable segment.  The clean
@@ -4040,6 +4082,7 @@ def select_primary_cad_edges(nodes: list[dict[str, Any]], edges: list[dict[str, 
         edge.setdefault('cad_include', False)
         edge.setdefault('cad_reason', 'unclassified')
 
+    excluded_notes = _exclude_note_region_edges(edges, ocr_status, annotations, image_size) if ocr_status and image_size else 0
     selected = sum(1 for edge in edges if edge.get('cad_include'))
     reason_counts: dict[str, int] = {}
     for edge in edges:
@@ -4047,6 +4090,7 @@ def select_primary_cad_edges(nodes: list[dict[str, Any]], edges: list[dict[str, 
         reason_counts[reason] = reason_counts.get(reason, 0) + 1
     return {
         'cad_primary_edges': selected,
+        'cad_excluded_note_edges': excluded_notes,
         'cad_review_edges': len(edges) - selected,
         'cad_recovered_vertical_connections': recovered,
         'cad_primary_paths': recovered + sum(1 for path in paths if path['edges'] and all(edges[i].get('cad_include') for i in path['edges'])),
@@ -5061,7 +5105,10 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
     )
     nodes,edges,components=endpoint_clusters(segments, ink=ink, text_mask=text_mask)
     ink_color_diagnostics = _annotate_edge_ink_color(edges, ink_layers["blue"], ink_layers["dark"])
-    cad_selection = select_primary_cad_edges(nodes, edges, min(w, h), image_size=(w, h), ink=ink, text_mask=text_mask)
+    cad_selection = select_primary_cad_edges(
+        nodes, edges, min(w, h), image_size=(w, h), ink=ink, text_mask=text_mask,
+        ocr_status=ocr_status, annotations=annotations,
+    )
     primary_opencv_edges = [edge for edge in edges if edge.get('cad_include')]
     primary_semantic_routes, semantic_validation = validate_primary_semantic_routes(
         semantic_routes, ink, text_mask, primary_opencv_edges, min(w, h)

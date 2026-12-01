@@ -1611,7 +1611,7 @@ class GraphTests(unittest.TestCase):
                 route_item = pipe_kwargs['format_schema']['properties']['routes']['items']
                 self.assertEqual(route_item['properties']['points']['maxItems'], 64)
                 self.assertEqual(pipe_kwargs['format_schema']['properties']['routes']['maxItems'], 64)
-                self.assertIn('одну полилинию', call.call_args.args[1].lower())
+                self.assertIn('два конца одного видимого отрезка', call.call_args.args[1].lower())
 
     def test_qwen_call_accepts_schema_and_marks_truncated_generation(self):
         class FakeResponse:
