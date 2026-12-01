@@ -254,8 +254,6 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       const record = edgeRecords[edgeIndex];
       const forward = record.fromId === currentNodeId;
       const oriented = forward ? record.points : [...record.points].reverse();
-      // A shared detector node can represent separated strokes. Leave the
-      // next edge available for its own route instead of exporting a bridge.
       if (routePoints.length && distance2d(routePoints.at(-1), oriented[0]) > 0.75) break;
       usedEdges.add(edgeIndex);
       routePoints.push(...(routePoints.length ? oriented.slice(1) : oriented).map(point => [...point]));
@@ -445,6 +443,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       reviewReason: 'Длинный штрих найден на подложке. Сверьте его начало и конец по эскизу.' });
   }
 
+  const pipesById = new Map(pipes.map(pipe => [pipe.id, pipe]));
   const junctions = [];
   for (const [nodeId, connectedPipeIds] of pipeIdsByNode.entries()) {
     const node = nodeById.get(nodeId);
@@ -457,7 +456,13 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     if (!node || node.review === true || neighbors.size < 3 || connected.length < 3) continue;
     const x = num(node.x, NaN), y = num(node.y, NaN);
     if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-    junctions.push({ id: safeId(`junction_${nodeId}`, 'junction'), x, y, pipeIds: connected });
+    // Detector topology may still reference a snapped node after restoring
+    // the original stroke endpoints. Require physical contact in the draft.
+    const touching = connected.filter(id => pipesById.get(id)?.points.some(
+      point => distance2d(point, [x, y]) <= 0.75
+    ));
+    if (touching.length < 3) continue;
+    junctions.push({ id: safeId(`junction_${nodeId}`, 'junction'), x, y, pipeIds: touching });
   }
 
   const labels = [];
