@@ -572,18 +572,21 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const x = num(raw?.x, num(bbox.x, NaN) + bw / 2);
     const y = num(raw?.y, num(bbox.y, NaN) + bh / 2);
     if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-    // The detector ranks its suggested types. Preserve the leading hypothesis
-    // only when the editor and both exporters implement that glyph.
-    const best = Array.isArray(raw.suggestedTypes)
-      ? raw.suggestedTypes.filter(item => Number.isFinite(item?.score) && item.score > 0)
-        .reduce((top, item) => !top || item.score > top.score ? item : top, null)
-      : null;
+    const suggestions = (Array.isArray(raw.suggestedTypes) ? raw.suggestedTypes : [])
+      .filter(item => Number.isFinite(item?.score) && item.score > 0)
+      .sort((left, right) => right.score - left.score);
+    const [best, runnerUp] = suggestions;
+    const ambiguous = Boolean(runnerUp && best.score - runnerUp.score < 0.08);
     const suggested = symbolAliases.get(best?.type) ?? best?.type;
-    const automatic = !isClassified && SYMBOL_TYPES.has(suggested) && suggested !== 'unknown';
+    const automatic = !isClassified && !ambiguous && SYMBOL_TYPES.has(suggested) && suggested !== 'unknown';
+    const reviewReason = isClassified ? '' : ambiguous
+      ? 'Несколько типов похожи на исходный знак. Выберите тип после сверки с эскизом.'
+      : automatic ? 'Тип предложен по шаблону. Подтвердите по эскизу.'
+        : 'Тип знака не определён. Сверьте его с исходным эскизом.';
     symbols.push({
       id: safeId(raw.id, `symbol_${symbols.length + 1}`),
       type: isClassified ? rawType : automatic ? suggested : 'unknown', x, y, rotation: num(raw.rotation, 0), label: '', scale: 1,
-      reviewOnly: !isClassified, reviewReason: automatic ? 'Тип предложен по шаблону. Подтвердите по эскизу.' : isClassified ? '' : `Не классифицированный знак (${text(raw.visualClass, 60)}). Выберите тип по оригинальному эскизу.`,
+      reviewOnly: !isClassified, reviewReason,
       confidence: Math.max(0, Math.min(1, num(automatic ? best.score : raw.confidence, 0)))
     });
   }
