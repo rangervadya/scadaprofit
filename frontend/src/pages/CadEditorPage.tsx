@@ -55,7 +55,7 @@ function SymbolShape({
   const scale = symbol.scale || 1;
   const rotation = symbol.rotation || 0;
   const common = {
-    stroke: selected ? '#f59e0b' : '#202020',
+    stroke: selected ? '#f59e0b' : symbol.reviewOnly ? '#a7651a' : '#202020',
     strokeWidth: selected ? 2.6 : 1.8,
     fill: 'none',
     vectorEffect: 'non-scaling-stroke' as const,
@@ -151,6 +151,7 @@ export function CadEditorPage() {
   const [decodedSource, setDecodedSource] = useState<string | null>(null);
   const [showGrid, setShowGrid] = useState(false);
   const [showReviewPipes, setShowReviewPipes] = useState(false);
+  const [showReviewSymbols, setShowReviewSymbols] = useState(true);
   const [showReviewLabels, setShowReviewLabels] = useState(false);
   const loadToken = useRef(0);
   const sourceUrl = project?.sourceUrl;
@@ -675,6 +676,10 @@ export function CadEditorPage() {
             <span>Линии на проверке ({project.pipes.filter((pipe) => pipe.reviewOnly).length})</span>
           </label>
           <label className="check">
+            <input type="checkbox" checked={showReviewSymbols} onChange={(event) => setShowReviewSymbols(event.target.checked)} />
+            <span>Символы на проверке ({project.symbols.filter((symbol) => symbol.reviewOnly).length})</span>
+          </label>
+          <label className="check">
             <input type="checkbox" checked={showReviewLabels} onChange={(event) => setShowReviewLabels(event.target.checked)} />
             <span>Подписи на проверке ({project.labels.filter((label) => label.reviewOnly).length})</span>
           </label>
@@ -822,7 +827,7 @@ export function CadEditorPage() {
                 />
               ))}
 
-              {project.symbols.map((symbol) => (
+              {project.symbols.filter((symbol) => showReviewSymbols || !symbol.reviewOnly || selection?.id === symbol.id).map((symbol) => (
                 <SymbolShape
                   key={symbol.id}
                   symbol={symbol}
@@ -991,6 +996,24 @@ export function CadEditorPage() {
 
           {selectedSymbol ? (
             <div className="stack stack--sm">
+              {selectedSymbol.reviewOnly && (
+                <div className="stack stack--sm">
+                  <p className="field__hint">{selectedSymbol.reviewReason || 'Сверьте тип символа по эскизу.'}</p>
+                  {sourceHref && (
+                    <svg
+                      width="100%"
+                      height="140"
+                      viewBox={`${selectedSymbol.x - 52} ${selectedSymbol.y - 36} 104 72`}
+                      role="img"
+                      aria-label="Фрагмент исходного эскиза вокруг символа"
+                    >
+                      <image href={sourceHref} width={project.width} height={project.height} preserveAspectRatio="none" />
+                      <circle cx={selectedSymbol.x} cy={selectedSymbol.y} r="18" fill="none"
+                        stroke="#a7651a" strokeDasharray="3 3" vectorEffect="non-scaling-stroke" />
+                    </svg>
+                  )}
+                </div>
+              )}
               <Field label="Тип">
                 <select
                   className="select select--sm"
