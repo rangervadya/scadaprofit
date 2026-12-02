@@ -548,6 +548,10 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   // review-only placeholders. The placeholder never enters clean SVG/DXF until
   // the operator chooses a real type in the editor.
   const symbolAliases = new Map([['shutoff_valve', 'valve']]);
+  const textRegions = [...sourceLabels, ...(Array.isArray(graph?.annotations) ? graph.annotations : [])]
+    .filter(label => /[\p{L}\p{N}]{2,}/u.test(String(label?.text || '')))
+    .map(label => label.bbox)
+    .filter(box => box && [box.x, box.y, box.w, box.h].every(Number.isFinite) && box.w > 0 && box.h > 0);
   const symbols = [];
   for (const raw of (Array.isArray(documentModel.symbols) ? documentModel.symbols : [])) {
     const inputType = String(raw?.type || '');
@@ -557,6 +561,14 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const bw = num(bbox.w, 0), bh = num(bbox.h, 0);
     const isUnknownCandidate = hasComponentModel && !isClassified && String(raw?.state || '') === 'review' && Boolean(raw?.visualClass) && bw >= 7 && bh >= 7 && bw <= 160 && bh <= 160;
     if (!isClassified && !isUnknownCandidate) continue;
+    // A compact text box covering most of a template hit is stronger
+    // evidence of handwriting than a tentative shape match near a pipe.
+    if (isUnknownCandidate && textRegions.some(box => {
+      const overlapWidth = Math.max(0, Math.min(bbox.x + bw, box.x + box.w) - Math.max(bbox.x, box.x));
+      const overlapHeight = Math.max(0, Math.min(bbox.y + bh, box.y + box.h) - Math.max(bbox.y, box.y));
+      return overlapWidth * overlapHeight >= bw * bh * 0.75
+        && box.w <= bw * 2 && box.h <= bh * 3;
+    })) continue;
     const x = num(raw?.x, num(bbox.x, NaN) + bw / 2);
     const y = num(raw?.y, num(bbox.y, NaN) + bh / 2);
     if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
