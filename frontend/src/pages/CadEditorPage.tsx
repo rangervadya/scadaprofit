@@ -550,15 +550,19 @@ export function CadEditorPage() {
           <Button icon="save" variant="primary" onClick={() => void save()} disabled={saving}>
             {saving ? <Spinner light /> : null} Сохранить
           </Button>
-          <a className="btn" href={`/api/manual-cad/projects/${encodeURIComponent(project.id)}/export.svg`}>
-            <Icon name="download" /> SVG
-          </a>
-          <a className="btn" href={`/api/manual-cad/projects/${encodeURIComponent(project.id)}/export.dwg`}>
-            <Icon name="download" /> DWG
-          </a>
-          <a className="btn" href={`/api/manual-cad/projects/${encodeURIComponent(project.id)}/export.dxf`}>
-            <Icon name="download" /> DXF
-          </a>
+          {(['svg', 'dwg', 'dxf'] as const).map((format) => (
+            <a
+              key={format}
+              className="btn"
+              href={dirty || saving ? undefined : `/api/manual-cad/projects/${encodeURIComponent(project.id)}/export.${format}`}
+              aria-disabled={dirty || saving}
+              onClick={() => {
+                if (dirty || saving) notify(saving ? 'Дождитесь окончания сохранения.' : 'Сохраните чертёж перед экспортом.', 'error');
+              }}
+            >
+              <Icon name="download" /> {format.toUpperCase()}
+            </a>
+          ))}
           <a
             className="btn"
             href={`/api/manual-cad/projects/${encodeURIComponent(project.id)}/preview.svg`}
