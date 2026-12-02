@@ -418,12 +418,52 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     });
   }
 
+  const primaryStrokeSegments = pipes.filter(pipe => pipe.visible !== false && !pipe.reviewOnly)
+    .flatMap(pipe => pipe.points.slice(1).map((end, index) => [pipe.points[index], end]));
+  const addVisibleInkRuns = (points, index) => {
+    const [start, end] = points;
+    const length = distance2d(start, end);
+    if (length < Math.min(width, height) * 0.25) return false;
+    const dx = (end[0] - start[0]) / length, dy = (end[1] - start[1]) / length;
+    const nearDetected = point => edgeRecords.some(({ points: segment }) =>
+      segment.some(endpoint => distance2d(endpoint, point) <= 9));
+    if (!nearDetected(start) || !nearDetected(end)) return false;
+
+    const covered = primaryStrokeSegments.flatMap(([a, b]) => {
+      const along = ([x, y]) => (x - start[0]) * dx + (y - start[1]) * dy;
+      const across = ([x, y]) => Math.abs((x - start[0]) * dy - (y - start[1]) * dx);
+      if (across(a) > 3 || across(b) > 3) return [];
+      const offsets = [along(a), along(b)].sort((left, right) => left - right);
+      return [[Math.max(0, offsets[0] - 2), Math.min(length, offsets[1] + 2)]];
+    }).filter(([first, last]) => first < last).sort((a, b) => a[0] - b[0]);
+
+    let cursor = 0;
+    let count = 0;
+    const pointAt = offset => [start[0] + dx * offset, start[1] + dy * offset];
+    for (const [first, last] of [...covered, [length, length]]) {
+      if (first - cursor >= 24) {
+        const run = [pointAt(cursor), pointAt(first)];
+        if (!isExcludedStroke({ geometry: run })) {
+          const id = safeId(`ink_visible_${index + 1}_${++count}`, 'ink_visible');
+          if (!usedPipeIds.has(id)) {
+            usedPipeIds.add(id);
+            pipes.push({ id, name: '', diameter: '', kind: 'pipe', points: run,
+              visible: true, source: 'visible-ink-run', reviewOnly: false });
+            primaryStrokeSegments.push(run);
+          }
+        }
+      }
+      cursor = Math.max(cursor, last);
+    }
+    return count > 0;
+  };
   const inkRoutes = Array.isArray(graph?.inkRouteCandidates) ? graph.inkRouteCandidates : [];
   for (const [index, candidate] of inkRoutes.slice(0, 30).entries()) {
     if (!(candidate?.ink_support >= 0.7) || candidate.points?.length !== 2) continue;
     const points = candidate.points;
     if (!points.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) continue;
     if (isExcludedStroke({ geometry: points })) continue;
+    if (candidate.ink_support === 1 && addVisibleInkRuns(points, index)) continue;
     const covered = pipes.some(pipe => pipe.visible !== false && pipe.points.slice(1).some((end, offset) => {
       const start = pipe.points[offset];
       const dx = end[0] - start[0], dy = end[1] - start[1];
@@ -456,8 +496,6 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     if (!node || node.review === true || neighbors.size < 3 || connected.length < 3) continue;
     const x = num(node.x, NaN), y = num(node.y, NaN);
     if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-    // Detector topology may still reference a snapped node after restoring
-    // the original stroke endpoints. Require physical contact in the draft.
     const touching = connected.filter(id => pipesById.get(id)?.points.some(
       point => distance2d(point, [x, y]) <= 0.75
     ));
