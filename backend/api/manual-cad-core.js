@@ -528,10 +528,18 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   if (sourceLabels.length) sourceLabels.forEach((label, index) => addLabel(label, `ocr_${index + 1}`));
   else if (Array.isArray(graph?.annotations)) graph.annotations.forEach((label, index) => addLabel(label, `ocr_${index + 1}`));
 
-  // Dimension candidates have a text value but no confirmed measurement
-  // endpoints. Preserve the reading as a movable OCR label, never as a made-up
-  // dimension line.
+  // Explicitly confirmed endpoints can become an editable dimension.
+  const dimensions = [];
   for (const dimension of (Array.isArray(documentModel.dimensions) ? documentModel.dimensions : [])) {
+    const a = point(dimension?.a, width, height), b = point(dimension?.b, width, height);
+    const value = text(dimension?.rawText || dimension?.text, 60);
+    if (dimension?.state === 'confirmed' && dimension.kind === 'length'
+        && a && b && distance2d(a, b) >= 1 && value) {
+      dimensions.push({ id: safeId(dimension.id, `dimension_${dimensions.length + 1}`), a, b, text: value });
+      const labelIndex = labels.findIndex(label => label.id === dimension.sourceAnnotationId);
+      if (labelIndex >= 0) labels.splice(labelIndex, 1);
+      continue;
+    }
     if (dimension?.sourceAnnotationId && seenLabelIds.has(String(dimension.sourceAnnotationId))) continue;
     if (dimension?.rawText) addLabel({ ...dimension, id: dimension.sourceAnnotationId || dimension.id, text: dimension.rawText }, dimension.id);
   }
@@ -542,7 +550,8 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   const symbolAliases = new Map([['shutoff_valve', 'valve']]);
   const symbols = [];
   for (const raw of (Array.isArray(documentModel.symbols) ? documentModel.symbols : [])) {
-    const rawType = String(raw?.type || '');
+    const inputType = String(raw?.type || '');
+    const rawType = symbolAliases.get(inputType) ?? inputType;
     const isClassified = SYMBOL_TYPES.has(rawType) && rawType !== 'unknown' && ['primary', 'confirmed'].includes(String(raw?.state || ''));
     const bbox = raw?.bbox && typeof raw.bbox === 'object' ? raw.bbox : {};
     const bw = num(bbox.w, 0), bh = num(bbox.h, 0);
@@ -570,7 +579,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   const incomplete = graph?.complete === false || graph?.analysisStatus === 'incomplete';
   const noteParts = [
     `Автоматический черновик по подготовленному изображению. Основных непрерывных маршрутов: ${pipes.filter(pipe => !pipe.reviewOnly).length}; кандидатов для ручной проверки: ${pipes.filter(pipe => pipe.reviewOnly).length}. При наличии топологических меток основной слой ограничен подтверждённой сетью; неоднозначные, непроверенные и короткие изолированные штрихи сохранены отдельно и не попадут в чистовой экспорт без подтверждения.`,
-    'Пересечения автоматически не соединяются. OCR-подписи не проверены; числовые значения сохранены как текст, не как размеры. Неизвестные символы не классифицированы.',
+    'Пересечения автоматически не соединяются. Распознанные числа без подтверждённых границ участка сохранены как текст. Неизвестные символы не классифицированы.',
     incomplete ? 'Исходная автоматическая обработка НЕ ЗАВЕРШЕНА. Восстановление неполное; проверьте и дополните по подложке.' : 'Обработка завершена вычислительно, но чертёж всё равно требует инженерной проверки.'
   ];
   return normalizeManualCadProject({
@@ -578,7 +587,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     paperSize: 'A4', drawingStyle: 'lpgcad-r1',
     siteAddress, entrance, sourceJobId, sourceStreetId, sourceBuildingId,
     analysisComplete: !incomplete, manualEditRevision: 0,
-    notes: noteParts.join(' '), pipes, junctions, symbols, labels, dimensions: [],
+    notes: noteParts.join(' '), pipes, junctions, symbols, labels, dimensions,
     sketchAssist: hasComponentModel ? {
       enabled: true,
       method: 'component-aware-high-recall-route-candidates',
