@@ -121,7 +121,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     ]
       .filter(label => label?.note_row === true || label?.noteRow === true)
       .map(label => label.bbox)
-      .filter(Boolean),
+      .filter(box => box && box.h > 0 && box.h <= height * 0.06),
   ];
   const isListStroke = edge => Array.isArray(edge.geometry) && edge.geometry.length >= 2
     && edge.source !== 'manual' && edge.detector !== 'MANUAL' && noteBoxes.some(box => edge.geometry.every(point =>
