@@ -3164,22 +3164,24 @@ def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | No
     """Find long straight blue and neutral ink strokes without changing topology."""
     blue, green, red = cv2.split(bgr.astype(np.int16))
     ink = ((blue - red > 12) & (blue - green > 4)).astype(np.uint8) * 255
-    routes = _long_ink_runs(ink, text_boxes)
-    # Graphite and black pen lack the chroma used by the blue-ink detector.
-    # Their strokes are evidence for review, since they can also be dimension lines.
+    blue_routes = _long_ink_runs(ink, text_boxes)
+    # Reserve room for graphite and black pen if blue handwriting fills
+    # the candidate budget. Neutral strokes still require review.
     brightest = np.maximum(np.maximum(blue, green), red)
     darkest = np.minimum(np.minimum(blue, green), red)
     neutral_color = brightest - darkest <= 16
     neutral = ((brightest < 215) & neutral_color).astype(np.uint8) * 255
-    for route in _long_ink_runs(neutral.copy(), text_boxes):
-        if len(routes) >= 30:
-            break
-        if any(
+    neutral_routes = [
+        {**route, 'review_only': True}
+        for route in _long_ink_runs(neutral.copy(), text_boxes)
+        if not any(
             all(_point_to_segment_distance(point, *existing['points']) <= 3 for point in route['points'])
-            for existing in routes
-        ):
-            continue
-        routes.append({**route, 'review_only': True})
+            for existing in blue_routes
+        )
+    ]
+    blue_limit = 30 - min(12, len(neutral_routes))
+    routes = blue_routes[:blue_limit]
+    routes.extend(neutral_routes[:30 - len(routes)])
     # Compare faint graphite against nearby paper, including uneven scans.
     # This mask is used only for review candidates anchored to an existing stroke.
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
