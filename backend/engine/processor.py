@@ -2743,7 +2743,9 @@ def _retry_diameter_closeups(gray, pytesseract, items, qwen_status):
             token = pytesseract.image_to_string(crop, lang='eng', config='--psm 8', timeout=3).strip()
         except RuntimeError:
             continue
-        match = re.fullmatch(r'(?:@|[Øø⌀]|DN)\s*([1-9][0-9]{0,3})', token, re.IGNORECASE)
+        # Tesseract can split a handwritten diameter glyph into '@e'.
+        # This is only a trigger for visual verification, not a diameter reading.
+        match = re.fullmatch(r'(?:@e?|[Øø⌀]|DN)\s*([1-9][0-9]{0,3})', token, re.IGNORECASE)
         if not match:
             continue
         calls += 1
