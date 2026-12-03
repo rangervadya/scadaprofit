@@ -2715,6 +2715,59 @@ def _read_rotated_dimensions(gray, pytesseract, output_type, existing, list_boxe
     return kept
 
 
+def _retry_diameter_closeups(gray, pytesseract, items, qwen_status):
+    """Retry numeric tokens that look like a diameter on an isolated crop."""
+    if not qwen_status.get('available'):
+        return 0
+    timeout = 20.0
+    url = os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat').strip()
+    model = qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct')
+    height, width = gray.shape
+    image = Image.fromarray(gray)
+    candidates = [
+        item for item in items
+        if re.fullmatch(r'[0-9]{2,5}', item['text'])
+        and item['confidence'] >= 55
+        and 7 <= item['bbox']['h'] <= 44
+    ]
+    candidates.sort(key=lambda item: -item['confidence'])
+    confirmed = calls = 0
+    for item in candidates[:24]:
+        if calls >= 4 or not _analysis_has_qwen_budget(timeout, 0, 20):
+            break
+        x, y, w, h = (item['bbox'][key] for key in ('x', 'y', 'w', 'h'))
+        crop = image.crop((max(0, x - 5), max(0, y - 4), min(width, x + w + 5), min(height, y + h + 4)))
+        crop = ImageOps.expand(crop.resize((crop.width * 8, crop.height * 8), Image.Resampling.BICUBIC),
+                               border=20, fill=255)
+        try:
+            token = pytesseract.image_to_string(crop, lang='eng', config='--psm 8', timeout=3).strip()
+        except RuntimeError:
+            continue
+        match = re.fullmatch(r'(?:@|[Øø⌀]|DN)\s*([1-9][0-9]{0,3})', token, re.IGNORECASE)
+        if not match:
+            continue
+        calls += 1
+        try:
+            result, _, _ = _qwen_call(
+                crop.convert('RGB'),
+                'Read only the single handwritten token in this crop. If an explicit diameter sign '
+                '(slashed circle, DN or ДУ) precedes the digits, return {"text":"Ø25"} using the '
+                'actual digits. Otherwise return {"text":""}. Do not infer a sign or a number.',
+                url=url, model=model, timeout=timeout, max_edge=640, num_predict=128,
+            )
+        except (OSError, ValueError, RuntimeError) as error:
+            _progress('OCR', f'Diameter close-up unavailable: {str(error)[:140]}')
+            continue
+        actual = re.fullmatch(r'(?:[Øø⌀]|DN|ДУ)\s*([1-9][0-9]{0,3})',
+                              str(result.get('text') or '').strip(), re.IGNORECASE)
+        if not actual or actual[1] != match[1]:
+            continue
+        item.update(text=f'Ø{actual[1]}', verified=True, include=True, ocr_agreed=True,
+                    source='qwen-diameter-closeup')
+        confirmed += 1
+    return confirmed
+
+
 def ocr_annotations(image_path: str, gray: np.ndarray, checkpoint_dir: str | Path | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run local Qwen OCR first and Tesseract as a complementary local OCR channel.
 
@@ -2801,6 +2854,11 @@ def ocr_annotations(image_path: str, gray: np.ndarray, checkpoint_dir: str | Pat
             ))
         except Exception as error:
             _progress('OCR', f'Rotated dimension OCR unavailable: {str(error)[:180]}')
+
+    if tesseract_error is None:
+        count = _retry_diameter_closeups(gray, pytesseract, tesseract_items, qwen_status)
+        if count:
+            _progress('OCR', f'Diameter close-ups verified: {count}')
 
     _progress('OCR', f'Tesseract OCR completed: annotations={len(tesseract_items)}')
     items = qwen_items + tesseract_items
