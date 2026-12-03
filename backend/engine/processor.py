@@ -3185,11 +3185,21 @@ def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | No
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     window = max(7, round(min(gray.shape) * 0.015)) | 1
     paper = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones((window, window), np.uint8))
-    faint = ((cv2.subtract(paper, gray) >= 12) & (brightest - darkest <= 22)).astype(np.uint8) * 255
+    contrast = cv2.subtract(paper, gray)
+    low_chroma = brightest - darkest <= 22
+    faint = ((contrast >= 12) & low_chroma).astype(np.uint8) * 255
     branch_ink = cv2.bitwise_or(neutral, faint)
     junction_search_radius = max(3, round(min(gray.shape) * 0.01))
+    # A faint vertical stroke can start below a junction obscured by a mark.
+    # Search nearby, without extending the candidate to reach the junction.
+    vertical_ink = ((contrast >= 8) & low_chroma).astype(np.uint8) * 255
+    vertical_proposals = _long_ink_runs(vertical_ink, text_boxes, branch_candidates=True, vertical_only=True)
+    other_proposals = _long_ink_runs(branch_ink, text_boxes, branch_candidates=True)
     branches = []
-    for route in _long_ink_runs(branch_ink, text_boxes, branch_candidates=True):
+    for route, radius in [
+        *((route, junction_search_radius * 2.2) for route in vertical_proposals),
+        *((route, junction_search_radius) for route in other_proposals),
+    ]:
         start, end = route['points']
         if any(
             all(_point_to_segment_distance(point, *existing['points']) <= 3 for point in (start, end))
@@ -3197,7 +3207,7 @@ def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | No
         ):
             continue
         if not any(
-            min(_point_to_segment_distance(point, *parent['points']) for point in (start, end)) <= junction_search_radius
+            min(_point_to_segment_distance(point, *parent['points']) for point in (start, end)) <= radius
             and max(_point_to_segment_distance(point, *parent['points']) for point in (start, end))
                 >= math.dist(start, end) * 0.4
             for parent in routes
@@ -3210,7 +3220,7 @@ def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | No
 
 
 def _long_ink_runs(
-    ink: np.ndarray, text_boxes: list[dict[str, Any]] | None, *, branch_candidates: bool = False,
+    ink: np.ndarray, text_boxes: list[dict[str, Any]] | None, *, branch_candidates: bool = False, vertical_only: bool = False,
 ) -> list[dict[str, Any]]:
     height, width = ink.shape
     scale = min(height, width)
@@ -3220,8 +3230,16 @@ def _long_ink_runs(
         right, bottom = min(width, x + box_width), min(height, y + box_height)
         if right > left and bottom > top:
             ink[top:bottom, left:right] = 0
+    proposal_ink = ink
+    if vertical_only:
+        # Keep locally vertical strokes as proposals. The original mask still
+        # determines how much of each proposal can be drawn.
+        widened = cv2.dilate(ink, np.ones((1, 3), np.uint8))
+        proposal_ink = cv2.morphologyEx(
+            widened, cv2.MORPH_OPEN, np.ones((max(9, round(scale * 0.012)), 1), np.uint8),
+        )
     lines = cv2.HoughLinesP(
-        ink, 1, np.pi / 180,
+        proposal_ink, 1, np.pi / 180,
         threshold=max(18, round(scale * 0.034)) if branch_candidates else max(30, round(scale * 0.07)),
         minLineLength=max(24, round(scale * 0.043)) if branch_candidates else max(65, round(scale * 0.11)),
         maxLineGap=3 if branch_candidates else max(4, round(scale * 0.021)),
@@ -3232,6 +3250,8 @@ def _long_ink_runs(
     routes = []
     minimum_fragment = max(24, round(scale * 0.043)) if branch_candidates else max(18, round(scale * 0.022))
     for x0, y0, x1, y1 in sorted(lines.reshape(-1, 4), key=lambda line: -math.dist(line[:2], line[2:])):
+        if vertical_only and abs(x1 - x0) > abs(y1 - y0) * 0.2:
+            continue
         samples = math.ceil(math.dist((x0, y0), (x1, y1))) + 1
         xs = np.rint(np.linspace(x0, x1, samples)).astype(int)
         ys = np.rint(np.linspace(y0, y1, samples)).astype(int)
