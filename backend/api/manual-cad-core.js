@@ -431,14 +431,40 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
 
   const primaryStrokeSegments = pipes.filter(pipe => pipe.visible !== false && !pipe.reviewOnly)
     .flatMap(pipe => pipe.points.slice(1).map((end, index) => [pipe.points[index], end]));
-  const addVisibleInkRuns = (points, index) => {
+  const inkRoutes = Array.isArray(graph?.inkRouteCandidates) ? graph.inkRouteCandidates : [];
+  // A branch must meet an existing primary segment or a long, continuous
+  // neutral-ink stroke. Newly added branches cannot validate each other.
+  const branchAnchors = [
+    ...primaryStrokeSegments,
+    ...inkRoutes.filter(route => route?.review_only === true && route.branch_candidate !== true &&
+      route.ink_support >= 0.99 && route.points?.length === 2 &&
+      route.points.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite)) &&
+      distance2d(...route.points) >= Math.min(width, height) * 0.12 &&
+      !isExcludedStroke({ geometry: route.points })).map(route => route.points),
+  ];
+  const isAnchoredInkBranch = ([start, end]) => {
+    const length = distance2d(start, end);
+    if (length < Math.max(48, Math.min(width, height) * 0.045)) return false;
+    return branchAnchors.some(([a, b]) => {
+      const span = distance2d(a, b);
+      if (span < 24) return false;
+      const ux = (b[0] - a[0]) / span, uy = (b[1] - a[1]) / span;
+      const across = ([x, y]) => Math.abs((x - a[0]) * uy - (y - a[1]) * ux);
+      const near = ([x, y]) => {
+        const along = (x - a[0]) * ux + (y - a[1]) * uy;
+        return along >= -2 && along <= span + 2 && across([x, y]) <= 2;
+      };
+      return (near(start) || near(end)) && Math.abs(across(start) - across(end)) >= length * 0.5;
+    });
+  };
+  const addVisibleInkRuns = (points, index, anchoredBranch = false) => {
     const [start, end] = points;
     const length = distance2d(start, end);
-    if (length < Math.min(width, height) * 0.25) return false;
+    if (!anchoredBranch && length < Math.min(width, height) * 0.25) return false;
     const dx = (end[0] - start[0]) / length, dy = (end[1] - start[1]) / length;
     const nearDetected = point => edgeRecords.some(({ points: segment }) =>
       segment.some(endpoint => distance2d(endpoint, point) <= 9));
-    if (!nearDetected(start) || !nearDetected(end)) return false;
+    if (!anchoredBranch && (!nearDetected(start) || !nearDetected(end))) return false;
 
     const covered = primaryStrokeSegments.flatMap(([a, b]) => {
       const along = ([x, y]) => (x - start[0]) * dx + (y - start[1]) * dy;
@@ -458,8 +484,8 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
           const id = safeId(`ink_visible_${index + 1}_${++count}`, 'ink_visible');
           if (!usedPipeIds.has(id)) {
             usedPipeIds.add(id);
-            pipes.push({ id, name: '', diameter: '', kind: 'pipe', points: run,
-              visible: true, source: 'visible-ink-run', reviewOnly: false });
+            pipes.push({ id, name: '', diameter: '', kind: anchoredBranch ? 'branch' : 'pipe', points: run,
+              visible: true, source: anchoredBranch ? 'anchored-ink-branch' : 'visible-ink-run', reviewOnly: false });
             primaryStrokeSegments.push(run);
           }
         }
@@ -468,13 +494,14 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     }
     return count > 0;
   };
-  const inkRoutes = Array.isArray(graph?.inkRouteCandidates) ? graph.inkRouteCandidates : [];
   for (const [index, candidate] of inkRoutes.slice(0, 58).entries()) {
     if (!(candidate?.ink_support >= 0.7) || candidate.points?.length !== 2) continue;
     const points = candidate.points;
     if (!points.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) continue;
     if (isExcludedStroke({ geometry: points })) continue;
     if (candidate.review_only !== true && candidate.ink_support === 1 && addVisibleInkRuns(points, index)) continue;
+    if (candidate.branch_candidate === true && candidate.ink_support >= 0.98 &&
+        isAnchoredInkBranch(points) && addVisibleInkRuns(points, index, true)) continue;
     const covered = pipes.some(pipe => pipe.visible !== false && pipe.points.slice(1).some((end, offset) => {
       const start = pipe.points[offset];
       const dx = end[0] - start[0], dy = end[1] - start[1];
@@ -685,7 +712,7 @@ export function normalizeManualCadProject(input, existing = null) {
     if (points.length < 2) continue;
     result.pipes.push({
       id: safeId(raw.id, 'pipe'),
-      source: ['qwen-ink-validated', 'ink-trace-assist'].includes(raw.source) ? raw.source : undefined,
+      source: ['qwen-ink-validated', 'ink-trace-assist', 'anchored-ink-branch'].includes(raw.source) ? raw.source : undefined,
       traceMetrics: raw.source === 'ink-trace-assist' && Array.isArray(raw.traceMetrics) ? raw.traceMetrics.slice(0, 32).map(metric => ({
         inkSupport: Math.max(0, Math.min(1, num(metric?.inkSupport, 0))),
         lengthPx: Math.max(0, num(metric?.lengthPx, 0)),
