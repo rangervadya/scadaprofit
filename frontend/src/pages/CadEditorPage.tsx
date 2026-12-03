@@ -151,6 +151,7 @@ export function CadEditorPage() {
   const [decodedSource, setDecodedSource] = useState<string | null>(null);
   const [showGrid, setShowGrid] = useState(false);
   const [showReviewPipes, setShowReviewPipes] = useState(false);
+  const [showReviewInkRoutes, setShowReviewInkRoutes] = useState(false);
   const [showReviewSymbols, setShowReviewSymbols] = useState(true);
   const [showReviewLabels, setShowReviewLabels] = useState(false);
   const loadToken = useRef(0);
@@ -524,6 +525,16 @@ export function CadEditorPage() {
   }
   if (!project) return null;
 
+  const reviewPipes = project.pipes.filter((pipe) => pipe.reviewOnly);
+  // Imported long-stroke candidates use this ID prefix, including in saved drafts.
+  const reviewInkRouteIds = new Set(
+    reviewPipes.filter((pipe) => /^review_ink_\d+$/.test(pipe.id)).map((pipe) => pipe.id),
+  );
+  const displayedPipes = project.pipes.filter((pipe) => {
+    if (!pipe.reviewOnly || (selection?.type === 'pipe' && selection.id === pipe.id)) return true;
+    return reviewInkRouteIds.has(pipe.id) ? showReviewInkRoutes : showReviewPipes;
+  });
+
   return (
     <>
       <nav className="breadcrumbs">
@@ -671,9 +682,15 @@ export function CadEditorPage() {
             <input type="checkbox" checked={showGrid} onChange={(event) => setShowGrid(event.target.checked)} />
             <span>Сетка</span>
           </label>
+          {reviewInkRouteIds.size > 0 && (
+            <label className="check">
+              <input type="checkbox" checked={showReviewInkRoutes} onChange={(event) => setShowReviewInkRoutes(event.target.checked)} />
+              <span>Длинные линии на проверке ({reviewInkRouteIds.size})</span>
+            </label>
+          )}
           <label className="check">
             <input type="checkbox" checked={showReviewPipes} onChange={(event) => setShowReviewPipes(event.target.checked)} />
-            <span>Линии на проверке ({project.pipes.filter((pipe) => pipe.reviewOnly).length})</span>
+            <span>Линии на проверке ({reviewPipes.length - reviewInkRouteIds.size})</span>
           </label>
           <label className="check">
             <input type="checkbox" checked={showReviewSymbols} onChange={(event) => setShowReviewSymbols(event.target.checked)} />
@@ -783,7 +800,7 @@ export function CadEditorPage() {
                 />
               ) : null}
 
-              {project.pipes.filter((pipe) => showReviewPipes || !pipe.reviewOnly || selection?.id === pipe.id).map((pipe) => (
+              {displayedPipes.map((pipe) => (
                 <g key={pipe.id} onPointerDown={(event) => startDrag(event, 'pipe', pipe.id, pipe)}>
                   <polyline points={pipe.points.map((point) => point.join(',')).join(' ')} fill="none" stroke="transparent" strokeWidth="9" />
                   <polyline
@@ -795,6 +812,7 @@ export function CadEditorPage() {
                         : pipe.reviewOnly ? '#a7651a' : '#202020'
                     }
                     strokeWidth={selection?.id === pipe.id ? 3 : 1.4}
+                    strokeDasharray={reviewInkRouteIds.has(pipe.id) ? '6 3' : undefined}
                     strokeLinecap="round"
                     strokeLinejoin="round"
                     opacity={pipe.visible === false ? 0.25 : 1}
