@@ -463,7 +463,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const points = candidate.points;
     if (!points.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) continue;
     if (isExcludedStroke({ geometry: points })) continue;
-    if (candidate.ink_support === 1 && addVisibleInkRuns(points, index)) continue;
+    if (candidate.review_only !== true && candidate.ink_support === 1 && addVisibleInkRuns(points, index)) continue;
     const covered = pipes.some(pipe => pipe.visible !== false && pipe.points.slice(1).some((end, offset) => {
       const start = pipe.points[offset];
       const dx = end[0] - start[0], dy = end[1] - start[1];

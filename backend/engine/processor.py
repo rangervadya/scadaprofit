@@ -3161,11 +3161,33 @@ def _text_region_mask(shape: tuple[int, int], annotations: list[dict[str, Any]] 
     return mask
 
 def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """Find long straight pen strokes for CAD review, without changing topology."""
-    height, width = bgr.shape[:2]
-    scale = min(height, width)
+    """Find long straight blue and neutral ink strokes without changing topology."""
     blue, green, red = cv2.split(bgr.astype(np.int16))
     ink = ((blue - red > 12) & (blue - green > 4)).astype(np.uint8) * 255
+    routes = _long_ink_runs(ink, text_boxes)
+    if len(routes) >= 30:
+        return routes
+    # Graphite and black pen lack the chroma used by the blue-ink detector.
+    # Their strokes are evidence for review, since they can also be dimension lines.
+    neutral = (
+        (np.maximum(np.maximum(blue, green), red) < 215)
+        & (np.maximum(np.maximum(blue, green), red) - np.minimum(np.minimum(blue, green), red) <= 16)
+    ).astype(np.uint8) * 255
+    for route in _long_ink_runs(neutral, text_boxes):
+        if any(
+            all(_point_to_segment_distance(point, *existing['points']) <= 3 for point in route['points'])
+            for existing in routes
+        ):
+            continue
+        routes.append({**route, 'review_only': True})
+        if len(routes) >= 30:
+            break
+    return routes
+
+
+def _long_ink_runs(ink: np.ndarray, text_boxes: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    height, width = ink.shape
+    scale = min(height, width)
     for box in text_boxes or []:
         x, y, box_width, box_height = (int(box[key]) for key in ('x', 'y', 'w', 'h'))
         left, top = max(0, x), max(0, y)
