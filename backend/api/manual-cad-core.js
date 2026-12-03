@@ -1078,6 +1078,18 @@ function dxfNumber(value) { return fmt(value); }
 function addDxfLine(out, layer, a, b) {
   out.push('0','LINE','8',layer,'10',dxfNumber(a[0]),'20',dxfNumber(a[1]),'30','0','11',dxfNumber(b[0]),'21',dxfNumber(b[1]),'31','0');
 }
+function addDxfPolyline(out, layer, points, closed = false) {
+  if (points.length < 2) return;
+  out.push('0','LWPOLYLINE','100','AcDbEntity','8',layer,'100','AcDbPolyline',
+    '90',String(points.length),'70',closed ? '1' : '0');
+  for (const [x, y] of points) out.push('10',fmt(x),'20',fmt(y));
+}
+
+function addDxfPipe(out, layer, points) {
+  if (points.length === 2) addDxfLine(out, layer, points[0], points[1]);
+  else addDxfPolyline(out, layer, points);
+}
+
 function escapeDxfText(value) {
   return String(value ?? '').replace(/[\r\n\t]/g, ' ').slice(0, 180).replace(/[^\x20-\x7E]/g, char => {
     const code = char.codePointAt(0);
@@ -1148,7 +1160,7 @@ export function renderManualCadDxf(rawProject) {
   out.push('0','ENDTAB','0','ENDSEC','0','SECTION','2','ENTITIES');
   for (const pipe of project.pipes) {
     if (pipe.visible === false || pipe.reviewOnly) continue;
-    for (let i = 1; i < pipe.points.length; i++) addDxfLine(out, 'PIPE_MAIN', dxfPoint(pipe.points[i - 1]), dxfPoint(pipe.points[i]));
+    addDxfPipe(out, 'PIPE_MAIN', pipe.points.map(dxfPoint));
     if (pipe.name || pipe.diameter) {
       const p = dxfPoint(pipe.points[Math.floor((pipe.points.length - 1) / 2)]);
       addDxfText(out, 'TEXT', [pipe.name, pipe.diameter ? `DN ${pipe.diameter}` : ''].filter(Boolean).join(' / '), p, 2.2);
@@ -1196,11 +1208,8 @@ function renderLpgCadR1Dxf(project) {
     out.push('0','LAYER','2',name,'70','0','62',String(color),'6','CONTINUOUS','370',String(weights[name] ?? 18));
   }
   out.push('0','ENDTAB','0','ENDSEC','0','SECTION','2','ENTITIES');
-  const addPolyline = (layer, points, closed = false) => {
-    if (points.length < 2) return;
-    out.push('0','LWPOLYLINE','100','AcDbEntity','8',layer,'100','AcDbPolyline','90',String(points.length),'70',closed ? '1' : '0');
-    for (const p of points) { const q = [p[0], pageH - p[1]]; out.push('10',fmt(q[0]),'20',fmt(q[1])); }
-  };
+  const addPolyline = (layer, points, closed = false) =>
+    addDxfPolyline(out, layer, points.map(([x, y]) => [x, pageH - y]), closed);
   addPolyline('SHEET', [[5,5],[pageW-5,5],[pageW-5,pageH-5],[5,pageH-5]], true);
   addPolyline('SHEET', [[area.x,area.y],[area.x+area.w,area.y],[area.x+area.w,area.y+area.h],[area.x,area.y+area.h]], true);
   const addTextAtPage = (layer, value, p, height = 2.4) => addDxfText(out, layer, value, [p[0], pageH - p[1]], height);
@@ -1208,7 +1217,7 @@ function renderLpgCadR1Dxf(project) {
     if (pipe.visible === false || pipe.reviewOnly) continue;
     const layer = pipe.kind === 'riser' ? 'RISERS' : pipe.kind === 'branch' ? 'BRANCH' : 'PIPE_MAIN';
     const points = pipe.points.map(toDxf);
-    for (let i = 1; i < points.length; i++) addDxfLine(out, layer, points[i - 1], points[i]);
+    addDxfPipe(out, layer, points);
     if (pipe.name || pipe.diameter) {
       const p = points[Math.floor((points.length - 1) / 2)];
       addDxfText(out, 'TEXT', [pipe.name, pipe.diameter ? `DN ${pipe.diameter}` : ''].filter(Boolean).join(' · '), [p[0] + 1, p[1] + 1], 1.8);
