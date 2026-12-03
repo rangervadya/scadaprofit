@@ -3167,10 +3167,10 @@ def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | No
     routes = _long_ink_runs(ink, text_boxes)
     # Graphite and black pen lack the chroma used by the blue-ink detector.
     # Their strokes are evidence for review, since they can also be dimension lines.
-    neutral = (
-        (np.maximum(np.maximum(blue, green), red) < 215)
-        & (np.maximum(np.maximum(blue, green), red) - np.minimum(np.minimum(blue, green), red) <= 16)
-    ).astype(np.uint8) * 255
+    brightest = np.maximum(np.maximum(blue, green), red)
+    darkest = np.minimum(np.minimum(blue, green), red)
+    neutral_color = brightest - darkest <= 16
+    neutral = ((brightest < 215) & neutral_color).astype(np.uint8) * 255
     for route in _long_ink_runs(neutral.copy(), text_boxes):
         if len(routes) >= 30:
             break
@@ -3180,8 +3180,16 @@ def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | No
         ):
             continue
         routes.append({**route, 'review_only': True})
+    # Compare faint graphite against nearby paper, including uneven scans.
+    # This mask is used only for review candidates anchored to an existing stroke.
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    window = max(7, round(min(gray.shape) * 0.015)) | 1
+    paper = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones((window, window), np.uint8))
+    faint = ((cv2.subtract(paper, gray) >= 12) & (brightest - darkest <= 22)).astype(np.uint8) * 255
+    branch_ink = cv2.bitwise_or(neutral, faint)
+    junction_search_radius = max(3, round(min(gray.shape) * 0.01))
     branches = []
-    for route in _long_ink_runs(neutral, text_boxes, branch_candidates=True):
+    for route in _long_ink_runs(branch_ink, text_boxes, branch_candidates=True):
         start, end = route['points']
         if any(
             all(_point_to_segment_distance(point, *existing['points']) <= 3 for point in (start, end))
@@ -3189,7 +3197,7 @@ def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | No
         ):
             continue
         if not any(
-            min(_point_to_segment_distance(point, *parent['points']) for point in (start, end)) <= 3
+            min(_point_to_segment_distance(point, *parent['points']) for point in (start, end)) <= junction_search_radius
             and max(_point_to_segment_distance(point, *parent['points']) for point in (start, end))
                 >= math.dist(start, end) * 0.4
             for parent in routes
