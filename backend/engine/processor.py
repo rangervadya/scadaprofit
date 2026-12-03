@@ -3194,6 +3194,35 @@ def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | No
     # Search nearby, without extending the candidate to reach the junction.
     vertical_ink = ((contrast >= 8) & low_chroma).astype(np.uint8) * 255
     vertical_proposals = _long_ink_runs(vertical_ink, text_boxes, branch_candidates=True, vertical_only=True)
+    # At high scan resolutions a second detection scale reduces fragmentation
+    # from uneven strokes. Recheck its proposals against the full-size mask.
+    if min(gray.shape) > 900:
+        factor = 900 / min(gray.shape)
+        reduced = cv2.resize(bgr, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
+        reduced_gray = cv2.cvtColor(reduced, cv2.COLOR_BGR2GRAY)
+        reduced_window = max(7, round(min(reduced_gray.shape) * 0.015)) | 1
+        reduced_paper = cv2.morphologyEx(
+            reduced_gray, cv2.MORPH_CLOSE, np.ones((reduced_window, reduced_window), np.uint8),
+        )
+        reduced_ink = (
+            (cv2.subtract(reduced_paper, reduced_gray) >= 8) & (np.ptp(reduced, axis=2) <= 22)
+        ).astype(np.uint8) * 255
+        reduced_boxes = [
+            {key: round(box[key] * factor) for key in ('x', 'y', 'w', 'h')}
+            for box in text_boxes or []
+        ]
+        proposals = _long_ink_runs(
+            reduced_ink, reduced_boxes, branch_candidates=True, vertical_only=True,
+        )
+        full_size_lines = [
+            [round(coordinate / factor) for point in route['points'] for coordinate in point]
+            for route in proposals
+        ]
+        vertical_proposals.extend(_long_ink_runs(
+            vertical_ink, text_boxes, branch_candidates=True, vertical_only=True,
+            proposed_lines=full_size_lines,
+        ))
+        vertical_proposals.sort(key=lambda route: -math.dist(*route['points']))
     other_proposals = _long_ink_runs(branch_ink, text_boxes, branch_candidates=True)
     branches = []
     for route, radius in [
@@ -3221,6 +3250,7 @@ def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | No
 
 def _long_ink_runs(
     ink: np.ndarray, text_boxes: list[dict[str, Any]] | None, *, branch_candidates: bool = False, vertical_only: bool = False,
+    proposed_lines: list[list[int]] | None = None,
 ) -> list[dict[str, Any]]:
     height, width = ink.shape
     scale = min(height, width)
@@ -3231,14 +3261,14 @@ def _long_ink_runs(
         if right > left and bottom > top:
             ink[top:bottom, left:right] = 0
     proposal_ink = ink
-    if vertical_only:
+    if vertical_only and proposed_lines is None:
         # Keep locally vertical strokes as proposals. The original mask still
         # determines how much of each proposal can be drawn.
         widened = cv2.dilate(ink, np.ones((1, 3), np.uint8))
         proposal_ink = cv2.morphologyEx(
             widened, cv2.MORPH_OPEN, np.ones((max(9, round(scale * 0.012)), 1), np.uint8),
         )
-    lines = cv2.HoughLinesP(
+    lines = np.asarray(proposed_lines) if proposed_lines is not None else cv2.HoughLinesP(
         proposal_ink, 1, np.pi / 180,
         threshold=max(18, round(scale * 0.034)) if branch_candidates else max(30, round(scale * 0.07)),
         minLineLength=max(24, round(scale * 0.043)) if branch_candidates else max(65, round(scale * 0.11)),
@@ -3253,8 +3283,8 @@ def _long_ink_runs(
         if vertical_only and abs(x1 - x0) > abs(y1 - y0) * 0.2:
             continue
         samples = math.ceil(math.dist((x0, y0), (x1, y1))) + 1
-        xs = np.rint(np.linspace(x0, x1, samples)).astype(int)
-        ys = np.rint(np.linspace(y0, y1, samples)).astype(int)
+        xs = np.rint(np.linspace(x0, x1, samples)).astype(int).clip(0, width - 1)
+        ys = np.rint(np.linspace(y0, y1, samples)).astype(int).clip(0, height - 1)
         supported = np.flatnonzero(halo[ys, xs])
         # Hough proposes an axis. Publish only runs with ink along that axis.
         breaks = np.flatnonzero(np.diff(supported) > 2) + 1
