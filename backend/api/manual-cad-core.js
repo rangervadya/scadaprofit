@@ -113,8 +113,18 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   const listBoxes = Array.isArray(diagnostics) ? diagnostics
     .filter(block => block?.strategy === 'numbered-left-margin-row-crops' && block.bbox)
     .map(block => block.bbox) : [];
+  const noteBoxes = [
+    ...listBoxes,
+    ...[
+      ...(Array.isArray(graph?.annotations) ? graph.annotations : []),
+      ...(Array.isArray(graph?.documentModel?.labels) ? graph.documentModel.labels : []),
+    ]
+      .filter(label => label?.note_row === true || label?.noteRow === true)
+      .map(label => label.bbox)
+      .filter(Boolean),
+  ];
   const isListStroke = edge => Array.isArray(edge.geometry) && edge.geometry.length >= 2
-    && edge.source !== 'manual' && listBoxes.some(box => edge.geometry.every(point =>
+    && edge.source !== 'manual' && edge.detector !== 'MANUAL' && noteBoxes.some(box => edge.geometry.every(point =>
       Array.isArray(point) && point[0] >= box.x && point[0] <= box.x + box.w
       && point[1] >= box.y && point[1] <= box.y + box.h));
   const headerLabels = (Array.isArray(graph?.annotations) ? graph.annotations : [])
@@ -136,7 +146,8 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     return (xSpan >= 28 && (Math.max(...ys) <= margin || Math.min(...ys) >= height - margin))
       || (ySpan >= 28 && (Math.max(...xs) <= margin || Math.min(...xs) >= width - margin));
   };
-  const isExcludedStroke = edge => isPageBorder(edge) || isListStroke(edge) || isHeaderStroke(edge);
+  const isExcludedStroke = edge =>
+    edge.cad_reason === 'note-region-review' || isPageBorder(edge) || isListStroke(edge) || isHeaderStroke(edge);
   const selectedEdges = rawEdges.filter(edge => {
     if (!edge) return false;
     if (edge.source === 'manual' && edge.detector === 'MANUAL') return true;

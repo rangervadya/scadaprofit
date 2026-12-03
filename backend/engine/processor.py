@@ -3903,6 +3903,10 @@ def _exclude_note_region_edges(edges, ocr_status, annotations, image_size):
         block['bbox'] for block in blocks
         if block.get('strategy') == 'numbered-left-margin-row-crops' and block.get('bbox')
     ]
+    note_boxes.extend(
+        item['bbox'] for item in annotations
+        if item.get('bbox') and (item.get('note_row') is True or item.get('noteRow') is True)
+    )
     header_boxes = [
         item['bbox'] for item in annotations
         if item.get('bbox') and item['bbox']['x'] > width * 0.8
