@@ -249,6 +249,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
 
   const pipes = [];
   const pipeIdsByNode = new Map();
+  const primaryPipeIdsByEdge = new Map();
   const usedEdges = new Set();
   const usedPipeIds = new Set();
   const registerNodePipe = (nodeId, pipeId) => {
@@ -325,6 +326,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     });
     if (!reviewOnly) {
       for (const nodeId of routeNodeIds) registerNodePipe(nodeId, pipeId);
+      for (const edge of routeEdges) primaryPipeIdsByEdge.set(String(edge.id), pipeId);
     }
   };
 
@@ -567,6 +569,31 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   const sourceLabels = Array.isArray(documentModel.labels) ? documentModel.labels : [];
   if (sourceLabels.length) sourceLabels.forEach((label, index) => addLabel(label, `ocr_${index + 1}`));
   else if (Array.isArray(graph?.annotations)) graph.annotations.forEach((label, index) => addLabel(label, `ocr_${index + 1}`));
+
+  const sourceLabelById = new Map(sourceLabels.map(label => [String(label.id), label]));
+  const diameterAssignments = new Map();
+  for (const dimension of (Array.isArray(documentModel.dimensions) ? documentModel.dimensions : [])) {
+    const label = sourceLabelById.get(String(dimension?.sourceAnnotationId));
+    if (dimension?.kind !== 'diameter' || dimension.state !== 'primary' ||
+        label?.state !== 'primary' || label.ocrAgreed !== true || label.noteRow === true) continue;
+    const match = String(dimension.rawText || '').trim().match(/^(?:DN|ДУ|Ø|⌀)\s*([1-9]\d{0,3})(?:\s*(?:мм|mm))?$/iu);
+    if (!match || Number(match[1]) !== Number(dimension.value)) continue;
+    const pipeId = primaryPipeIdsByEdge.get(String(dimension.targetId));
+    if (!pipeId) continue;
+    if (!diameterAssignments.has(pipeId)) diameterAssignments.set(pipeId, []);
+    diameterAssignments.get(pipeId).push({ value: match[1], labelId: safeId(label.id, 'ocr') });
+  }
+  for (const [pipeId, assignments] of diameterAssignments) {
+    const pipe = pipesById.get(pipeId);
+    const value = assignments[0].value;
+    if (!pipe || (pipe.diameter && pipe.diameter !== value) ||
+        assignments.some(assignment => assignment.value !== value)) continue;
+    pipe.diameter = value;
+    const assignedIds = new Set(assignments.map(assignment => assignment.labelId));
+    for (let index = labels.length - 1; index >= 0; index -= 1) {
+      if (assignedIds.has(labels[index].id)) labels.splice(index, 1);
+    }
+  }
 
   // Explicitly confirmed endpoints can become an editable dimension.
   const dimensions = [];
