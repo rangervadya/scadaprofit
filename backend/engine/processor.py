@@ -2770,6 +2770,56 @@ def _retry_diameter_closeups(gray, pytesseract, items, qwen_status):
     return confirmed
 
 
+def _retry_length_rows_below_diameters(gray, items, qwen_status):
+    """Recover a separate numeric line below a verified diameter for review."""
+    diameters = [item for item in items if item.get('source') == 'qwen-diameter-closeup']
+    if not diameters:
+        return 0
+    height, width = gray.shape
+    image = Image.fromarray(gray)
+    timeout = 20.0
+    recovered = 0
+    for diameter in diameters:
+        if not _analysis_has_qwen_budget(timeout, 0, 20):
+            break
+        box = diameter['bbox']
+        bottom = box['y'] + box['h']
+        nearby = [
+            item for item in items
+            if item.get('source') == 'tesseract' and not item.get('verified')
+            and re.fullmatch(r'[0-9bBsSoOzZIOl]{2,5}', item['text'])
+            and not item['text'].isdigit()
+            and 0 <= item['bbox']['y'] - bottom <= box['h']
+            and item['bbox']['x'] < box['x'] + box['w']
+            and item['bbox']['x'] + item['bbox']['w'] > box['x']
+        ]
+        if len(nearby) != 1:
+            continue
+        item = nearby[0]
+        x, y, w, h = (item['bbox'][key] for key in ('x', 'y', 'w', 'h'))
+        crop = image.crop((max(0, x - 5), max(bottom, y - 3),
+                           min(width, x + w + 5), min(height, y + h + 3)))
+        crop = ImageOps.expand(crop.resize((crop.width * 8, crop.height * 8), Image.Resampling.BICUBIC),
+                               border=20, fill=255).convert('RGB')
+        try:
+            result, _, _ = _qwen_call(
+                crop, 'Transcribe only the handwritten number in this crop. '
+                'Return JSON with field "text" containing the exact digits, or an empty string '
+                'if any digit is unclear or if the crop includes letters. Do not infer units.',
+                url=os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat').strip(),
+                model=qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct'),
+                timeout=timeout, max_edge=640, num_predict=128,
+            )
+        except (OSError, ValueError, RuntimeError) as error:
+            _progress('OCR', f'Length close-up unavailable: {str(error)[:140]}')
+            continue
+        value = str(result.get('text') or '').strip()
+        if re.fullmatch(r'[1-9][0-9]{1,4}', value):
+            item.update(text=value, source='qwen-length-closeup', verified=False, include=False)
+            recovered += 1
+    return recovered
+
+
 def ocr_annotations(image_path: str, gray: np.ndarray, checkpoint_dir: str | Path | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run local Qwen OCR first and Tesseract as a complementary local OCR channel.
 
@@ -2861,6 +2911,9 @@ def ocr_annotations(image_path: str, gray: np.ndarray, checkpoint_dir: str | Pat
         count = _retry_diameter_closeups(gray, pytesseract, tesseract_items, qwen_status)
         if count:
             _progress('OCR', f'Diameter close-ups verified: {count}')
+            lengths = _retry_length_rows_below_diameters(gray, tesseract_items, qwen_status)
+            if lengths:
+                _progress('OCR', f'Length close-ups recovered for review: {lengths}')
 
     _progress('OCR', f'Tesseract OCR completed: annotations={len(tesseract_items)}')
     items = qwen_items + tesseract_items
