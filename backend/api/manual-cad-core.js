@@ -458,7 +458,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     return count > 0;
   };
   const inkRoutes = Array.isArray(graph?.inkRouteCandidates) ? graph.inkRouteCandidates : [];
-  for (const [index, candidate] of inkRoutes.slice(0, 42).entries()) {
+  for (const [index, candidate] of inkRoutes.slice(0, 58).entries()) {
     if (!(candidate?.ink_support >= 0.7) || candidate.points?.length !== 2) continue;
     const points = candidate.points;
     if (!points.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) continue;

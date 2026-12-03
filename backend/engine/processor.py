@@ -3245,12 +3245,58 @@ def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | No
         branches.append({**route, 'review_only': True, 'branch_candidate': True})
         if len(branches) >= 12:
             break
-    return routes + branches
+    # Line-segment detection also picks up shorter strokes at the ends of
+    # branches. Keep these as separate review candidates, without snapping.
+    if not branches:
+        return routes
+    detector = cv2.createLineSegmentDetector()
+    height, width = gray.shape
+    radius = max(48, round(min(gray.shape) * 0.1))
+    detail_lines = []
+    for branch in branches:
+        for x, y in branch['points']:
+            left, top = max(0, x - radius), max(0, y - radius)
+            right, bottom = min(width, x + radius), min(height, y + radius)
+            detected = detector.detect(gray[top:bottom, left:right])[0]
+            if detected is not None:
+                lines = np.rint(detected.reshape(-1, 4)).astype(int)
+                detail_lines.extend((lines + [left, top, left, top]).tolist())
+    details = _long_ink_runs(
+        (contrast >= 6).astype(np.uint8) * 255, text_boxes, branch_candidates=True,
+        proposed_lines=detail_lines, short_details=True,
+    )
+    continued = []
+    anchors = branches
+    for _ in range(3):
+        next_anchors = []
+        for detail in details:
+            points = detail['points']
+            if not any(
+                (math.dist(point, endpoint) <= junction_search_radius
+                 or _point_to_segment_distance(endpoint, *points) <= 5)
+                and math.dist(other, opposite) > math.dist(endpoint, opposite) + 12
+                and math.dist(other, endpoint) < math.dist(other, opposite)
+                for anchor in anchors
+                for endpoint, opposite in (anchor['points'], anchor['points'][::-1])
+                for point, other in (points, points[::-1])
+            ):
+                continue
+            if any(
+                all(_point_to_segment_distance(point, *existing['points']) <= 5 for point in points)
+                for existing in [*routes, *branches, *continued, *next_anchors]
+            ):
+                continue
+            next_anchors.append({**detail, 'review_only': True, 'branch_candidate': True})
+            if len(continued) + len(next_anchors) >= 16:
+                return routes + branches + continued + next_anchors
+        continued.extend(next_anchors)
+        anchors = next_anchors
+    return routes + branches + continued
 
 
 def _long_ink_runs(
     ink: np.ndarray, text_boxes: list[dict[str, Any]] | None, *, branch_candidates: bool = False, vertical_only: bool = False,
-    proposed_lines: list[list[int]] | None = None,
+    proposed_lines: list[list[int]] | None = None, short_details: bool = False,
 ) -> list[dict[str, Any]]:
     height, width = ink.shape
     scale = min(height, width)
@@ -3279,6 +3325,8 @@ def _long_ink_runs(
     halo = cv2.dilate(ink, np.ones((3, 3), np.uint8))
     routes = []
     minimum_fragment = max(24, round(scale * 0.043)) if branch_candidates else max(18, round(scale * 0.022))
+    if short_details:
+        minimum_fragment = max(18, round(scale * 0.02))
     for x0, y0, x1, y1 in sorted(lines.reshape(-1, 4), key=lambda line: -math.dist(line[:2], line[2:])):
         if vertical_only and abs(x1 - x0) > abs(y1 - y0) * 0.2:
             continue
@@ -3302,7 +3350,7 @@ def _long_ink_runs(
             ):
                 continue
             routes.append({'points': [start, end], 'ink_support': round(support, 3)})
-            if len(routes) >= (120 if branch_candidates else 30):
+            if len(routes) >= (600 if short_details else 120 if branch_candidates else 30):
                 return routes
     return routes
 
