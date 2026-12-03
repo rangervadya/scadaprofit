@@ -574,11 +574,21 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   const diameterAssignments = new Map();
   for (const dimension of (Array.isArray(documentModel.dimensions) ? documentModel.dimensions : [])) {
     const label = sourceLabelById.get(String(dimension?.sourceAnnotationId));
-    if (dimension?.kind !== 'diameter' || dimension.state !== 'primary' ||
+    if (dimension?.kind !== 'diameter' || !['primary', 'review'].includes(dimension.state) ||
         label?.state !== 'primary' || label.ocrAgreed !== true || label.noteRow === true) continue;
     const match = String(dimension.rawText || '').trim().match(/^(?:DN|ДУ|Ø|⌀)\s*([1-9]\d{0,3})(?:\s*(?:мм|mm))?$/iu);
     if (!match || Number(match[1]) !== Number(dimension.value)) continue;
-    const pipeId = primaryPipeIdsByEdge.get(String(dimension.targetId));
+    let pipeId = dimension.state === 'primary' && primaryPipeIdsByEdge.get(String(dimension.targetId));
+    if (!pipeId && dimension.state === 'review' && !dimension.targetId &&
+        Array.isArray(dimension.candidateTargetIds)) {
+      // OCR ambiguity between fragments of the same exported pipe is not
+      // ambiguity between pipes. Require two distinct mapped fragments.
+      const mappedCandidates = [...new Set(dimension.candidateTargetIds.map(String))]
+        .map(id => primaryPipeIdsByEdge.get(id)).filter(Boolean);
+      if (mappedCandidates.length >= 2 && new Set(mappedCandidates).size === 1) {
+        [pipeId] = mappedCandidates;
+      }
+    }
     if (!pipeId) continue;
     if (!diameterAssignments.has(pipeId)) diameterAssignments.set(pipeId, []);
     diameterAssignments.get(pipeId).push({ value: match[1], labelId: safeId(label.id, 'ocr') });
