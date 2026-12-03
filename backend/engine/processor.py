@@ -3165,27 +3165,45 @@ def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | No
     blue, green, red = cv2.split(bgr.astype(np.int16))
     ink = ((blue - red > 12) & (blue - green > 4)).astype(np.uint8) * 255
     routes = _long_ink_runs(ink, text_boxes)
-    if len(routes) >= 30:
-        return routes
     # Graphite and black pen lack the chroma used by the blue-ink detector.
     # Their strokes are evidence for review, since they can also be dimension lines.
     neutral = (
         (np.maximum(np.maximum(blue, green), red) < 215)
         & (np.maximum(np.maximum(blue, green), red) - np.minimum(np.minimum(blue, green), red) <= 16)
     ).astype(np.uint8) * 255
-    for route in _long_ink_runs(neutral, text_boxes):
+    for route in _long_ink_runs(neutral.copy(), text_boxes):
+        if len(routes) >= 30:
+            break
         if any(
             all(_point_to_segment_distance(point, *existing['points']) <= 3 for point in route['points'])
             for existing in routes
         ):
             continue
         routes.append({**route, 'review_only': True})
-        if len(routes) >= 30:
+    branches = []
+    for route in _long_ink_runs(neutral, text_boxes, branch_candidates=True):
+        start, end = route['points']
+        if any(
+            all(_point_to_segment_distance(point, *existing['points']) <= 3 for point in (start, end))
+            for existing in [*routes, *branches]
+        ):
+            continue
+        if not any(
+            min(_point_to_segment_distance(point, *parent['points']) for point in (start, end)) <= 3
+            and max(_point_to_segment_distance(point, *parent['points']) for point in (start, end))
+                >= math.dist(start, end) * 0.4
+            for parent in routes
+        ):
+            continue
+        branches.append({**route, 'review_only': True, 'branch_candidate': True})
+        if len(branches) >= 12:
             break
-    return routes
+    return routes + branches
 
 
-def _long_ink_runs(ink: np.ndarray, text_boxes: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+def _long_ink_runs(
+    ink: np.ndarray, text_boxes: list[dict[str, Any]] | None, *, branch_candidates: bool = False,
+) -> list[dict[str, Any]]:
     height, width = ink.shape
     scale = min(height, width)
     for box in text_boxes or []:
@@ -3195,14 +3213,16 @@ def _long_ink_runs(ink: np.ndarray, text_boxes: list[dict[str, Any]] | None) -> 
         if right > left and bottom > top:
             ink[top:bottom, left:right] = 0
     lines = cv2.HoughLinesP(
-        ink, 1, np.pi / 180, threshold=max(30, round(scale * 0.07)),
-        minLineLength=max(65, round(scale * 0.11)), maxLineGap=max(4, round(scale * 0.021)),
+        ink, 1, np.pi / 180,
+        threshold=max(18, round(scale * 0.034)) if branch_candidates else max(30, round(scale * 0.07)),
+        minLineLength=max(24, round(scale * 0.043)) if branch_candidates else max(65, round(scale * 0.11)),
+        maxLineGap=3 if branch_candidates else max(4, round(scale * 0.021)),
     )
     if lines is None:
         return []
     halo = cv2.dilate(ink, np.ones((3, 3), np.uint8))
     routes = []
-    minimum_fragment = max(18, round(scale * 0.022))
+    minimum_fragment = max(24, round(scale * 0.043)) if branch_candidates else max(18, round(scale * 0.022))
     for x0, y0, x1, y1 in sorted(lines.reshape(-1, 4), key=lambda line: -math.dist(line[:2], line[2:])):
         samples = math.ceil(math.dist((x0, y0), (x1, y1))) + 1
         xs = np.rint(np.linspace(x0, x1, samples)).astype(int)
@@ -3224,7 +3244,7 @@ def _long_ink_runs(ink: np.ndarray, text_boxes: list[dict[str, Any]] | None) -> 
             ):
                 continue
             routes.append({'points': [start, end], 'ink_support': round(support, 3)})
-            if len(routes) >= 30:
+            if len(routes) >= (120 if branch_candidates else 30):
                 return routes
     return routes
 

@@ -458,7 +458,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     return count > 0;
   };
   const inkRoutes = Array.isArray(graph?.inkRouteCandidates) ? graph.inkRouteCandidates : [];
-  for (const [index, candidate] of inkRoutes.slice(0, 30).entries()) {
+  for (const [index, candidate] of inkRoutes.slice(0, 42).entries()) {
     if (!(candidate?.ink_support >= 0.7) || candidate.points?.length !== 2) continue;
     const points = candidate.points;
     if (!points.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) continue;
@@ -480,7 +480,9 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     if (usedPipeIds.has(id)) continue;
     usedPipeIds.add(id);
     pipes.push({ id, name: '', diameter: '', kind: 'pipe', points, visible: true, reviewOnly: true,
-      reviewReason: 'Длинный штрих найден на подложке. Сверьте его начало и конец по эскизу.' });
+      reviewReason: candidate.branch_candidate === true
+        ? 'Возможное ответвление найдено на подложке. Сверьте участок и место примыкания по эскизу.'
+        : 'Длинный штрих найден на подложке. Сверьте его начало и конец по эскизу.' });
   }
 
   const pipesById = new Map(pipes.map(pipe => [pipe.id, pipe]));
