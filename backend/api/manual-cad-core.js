@@ -125,6 +125,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   ];
   // Identify a handwritten list from a column of OCR row numbers and
   // nearby text. Exclude only strokes wholly inside its supported bounds.
+  const calloutListMargins = [];
   const tileLabels = (Array.isArray(graph?.annotations) ? graph.annotations : [])
     .filter(label => label?.source === 'qwen3-vl' && label.verified === true &&
       label.bbox && ['x', 'y', 'w', 'h'].every(key => Number.isFinite(label.bbox[key])));
@@ -149,6 +150,13 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const right = Math.max(...textRows.map(({ bbox }) => bbox.x + bbox.w)) + seed.bbox.w / 2;
     const last = rows.at(-1).bbox;
     noteBoxes.push({ x, y, w: right - x, h: last.y + last.h + spacing / 2 - y });
+    // OCR boxes often start inside the circle around a handwritten list index.
+    // Use the wider bounds only for callouts, leaving pipe filtering as it was.
+    const inset = seed.bbox.w / 2;
+    calloutListMargins.push({
+      x: x - inset, y: y - spacing, w: right - x + inset,
+      h: last.y + last.h + spacing * 1.5 - y,
+    });
   }
   const isListStroke = edge => Array.isArray(edge.geometry) && edge.geometry.length >= 2
     && edge.source !== 'manual' && edge.detector !== 'MANUAL' && noteBoxes.some(box => edge.geometry.every(point =>
@@ -780,7 +788,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     if (!/^[1-9][0-9]{0,2}$/.test(number) || !center || !target ||
         calloutCandidates.filter(item => String(item?.number) === number).length !== 1 ||
         symbols.some(symbol => symbol.type === 'callout' && symbol.label === number) ||
-        [center, target].some(([x, y]) => noteBoxes.some(box =>
+        [center, target].some(([x, y]) => [...noteBoxes, ...calloutListMargins].some(box =>
           x >= box.x && x <= box.x + box.w && y >= box.y && y <= box.y + box.h))) continue;
 
     const nearby = primaryStrokeSegments.flatMap(([a, b]) => {
