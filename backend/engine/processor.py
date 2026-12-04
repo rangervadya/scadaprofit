@@ -3273,17 +3273,22 @@ def _text_region_mask(shape: tuple[int, int], annotations: list[dict[str, Any]] 
             cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
     return mask
 
-def _read_numbered_callouts(bgr, qwen_status):
+def _read_callout_tile(bgr, qwen_status):
     """Propose circled numbers with visible leaders, then check the ink."""
     timeout = 25.0
     if not qwen_status.get('available') or not _analysis_has_qwen_budget(timeout, 0, 15):
         return []
     height, width = bgr.shape[:2]
+    image = Image.fromarray(bgr[:, :, ::-1])
+    factor = min(2, 1500 / max(width, height))
+    if factor > 1:
+        image = image.resize((round(width * factor), round(height * factor)), Image.Resampling.BICUBIC)
     try:
         result, _, _ = _qwen_call(
-            Image.fromarray(bgr[:, :, ::-1]),
+            image,
             'Найди обведённые номера у трубопровода, от которых реально проведена линия '
-            'к конкретной точке на трубе. Игнорируй списки, легенду, размеры, и номера без линии. '
+            'к конкретной точке на трубе. Линия может быть бледной, короткой или наклонной. '
+            'Игнорируй списки, легенду, размеры и номера без линии. '
             'Верни JSON {"callouts":[{"number":"7","box":[x1,y1,x2,y2],'
             '"target":[x,y]}]}. box охватывает весь круг, target — конец линии на трубе. '
             'Все координаты нормированы от 0 до 1000 по каждой оси. Если сомневаешься, пропусти.',
@@ -3335,6 +3340,34 @@ def _read_numbered_callouts(bgr, qwen_status):
         if sum(leader) < 14:
             continue
         candidates.append({'number': number, 'position': [x, y], 'target': target})
+    _progress('CAD', f'Callout crop: proposed={len(items) if isinstance(items, list) else 0}, accepted={len(candidates)}')
+    return candidates
+
+
+def _read_numbered_callouts(bgr, qwen_status):
+    """Read overlapping crops and return points in source-image coordinates."""
+    height, width = bgr.shape[:2]
+    if not qwen_status.get('available'):
+        return []
+    if min(width, height) < 280:
+        return _read_callout_tile(bgr, qwen_status)
+    tile_width = math.ceil(width * .65)
+    tile_height = math.ceil(height * .65)
+    candidates = []
+    for left, top in ((0, 0), (0, height - tile_height),
+                      (width - tile_width, 0), (width - tile_width, height - tile_height)):
+        if not _analysis_has_qwen_budget(25.0, 0, 15):
+            _progress('CAD', 'Remaining callout crops skipped: job time budget')
+            break
+        crop = bgr[top:top + tile_height, left:left + tile_width]
+        for item in _read_callout_tile(crop, qwen_status):
+            position = [item['position'][0] + left, item['position'][1] + top]
+            target = [item['target'][0] + left, item['target'][1] + top]
+            if any(existing['number'] == item['number']
+                   and math.dist(existing['position'], position) <= 8
+                   and math.dist(existing['target'], target) <= 4 for existing in candidates):
+                continue
+            candidates.append({**item, 'position': position, 'target': target})
     return candidates
 
 
