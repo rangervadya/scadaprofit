@@ -3273,15 +3273,52 @@ def _text_region_mask(shape: tuple[int, int], annotations: list[dict[str, Any]] 
             cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
     return mask
 
+def _blue_callout_ring_boxes(bgr):
+    """Vote for a circular outline even when the blue ink has small gaps."""
+    height, width = bgr.shape[:2]
+    blue, green, red = bgr.astype(np.int16).transpose(2, 0, 1)
+    mask = ((blue-red >= 7) & (blue-green >= 2) & (red < 246)).astype(np.uint8)
+    unit = max(.65, min(1.6, min(height, width) / 1238))
+    tolerance = max(1, round(3 * unit))
+    band = cv2.dilate(mask, np.ones((2*tolerance+1, 2*tolerance+1), np.uint8))
+    angles = np.linspace(0, math.tau, 24, endpoint=False)
+    proposals = []
+    for radius in sorted({round(r*unit) for r in (10, 14, 18, 22, 26, 30)}):
+        if 2*radius >= min(height, width):
+            continue
+        votes = np.zeros((height-2*radius, width-2*radius), dtype=np.uint8)
+        for angle in angles:
+            dx = radius + round(radius * math.cos(angle))
+            dy = radius + round(radius * math.sin(angle))
+            votes += band[dy:dy+votes.shape[0], dx:dx+votes.shape[1]]
+        for _ in range(12):
+            iy, ix = np.unravel_index(votes.argmax(), votes.shape)
+            score = int(votes[iy, ix])
+            if score < 19:
+                break
+            proposals.append((int(ix), int(iy), 2*radius, 2*radius, score/24))
+            votes[max(0,iy-radius):iy+radius+1, max(0,ix-radius):ix+radius+1] = 0
+
+    boxes = []
+    for box in sorted(proposals, key=lambda b: (b[4], b[2]), reverse=True):
+        x, y, w, h, _ = box
+        center = (x+w/2, y+h/2)
+        if any(math.dist(center, (bx+bw/2, by+bh/2)) <= max(w, bw)*.45
+               for bx, by, bw, bh, _ in boxes):
+            continue
+        boxes.append(box)
+    return boxes
+
+
 def _callout_ring_boxes(bgr):
     """Find compact enclosed marks using contours of the scan ink."""
     height, width = bgr.shape[:2]
     ink = (bgr.min(axis=2) < 178).astype(np.uint8)
     closed = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     contours, hierarchy = cv2.findContours(closed, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    boxes = _blue_callout_ring_boxes(bgr)
     if hierarchy is None:
-        return []
-    boxes = []
+        return boxes
     limit = min(74, min(height, width) * .09)
     for contour, relation in zip(contours, hierarchy[0]):
         if relation[3] < 0:
@@ -3291,7 +3328,10 @@ def _callout_ring_boxes(bgr):
             continue
         compactness = cv2.contourArea(contour) / (w*h)
         if .57 <= compactness <= .91:
-            boxes.append((x, y, w, h, compactness))
+            center = (x+w/2, y+h/2)
+            if all(math.dist(center, (bx+bw/2, by+bh/2)) > max(w, bw)*.4
+                   for bx, by, bw, bh, _ in boxes):
+                boxes.append((x, y, w, h, compactness))
     return boxes
 
 
@@ -3337,7 +3377,7 @@ def _read_numbered_callouts(bgr, qwen_status, edges=(), diagnostics=None):
     height, width = bgr.shape[:2]
     boxes = _callout_ring_boxes(bgr)
     proposals = [(box, _ring_leader_target(box, edges)) for box in boxes]
-    proposals.sort(key=lambda item: (item[1] is None, -item[0][2]*item[0][3]))
+    proposals.sort(key=lambda item: (-item[0][4], item[1] is None, -item[0][2]*item[0][3]))
     markers, candidates = [], []
     for box, target in proposals[:6]:
         if not _analysis_has_qwen_budget(25.0, 0, 15):
