@@ -3273,6 +3273,46 @@ def _text_region_mask(shape: tuple[int, int], annotations: list[dict[str, Any]] 
             cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
     return mask
 
+def _ink_supported_route_gaps(bgr, edges):
+    """Check the space between trimmed ends at an existing graph node."""
+    height, width = bgr.shape[:2]
+    ink = bgr.min(axis=2) < 150
+    incident = {}
+    for edge in edges:
+        if not edge.get('cad_include') or edge.get('ink_support', 0) < .9:
+            continue
+        points = edge.get('raw_geometry') if edge.get('auto_joined_gap') else edge.get('geometry')
+        if not points or len(points) < 2:
+            continue
+        for node, start, inside in ((edge.get('from'), points[0], points[1]),
+                                    (edge.get('to'), points[-1], points[-2])):
+            if node is not None and math.dist(start, inside) >= 20:
+                incident.setdefault(node, []).append((edge['id'], start, inside))
+    gaps = []
+    for ends in incident.values():
+        candidates = []
+        for pair in ((a, b) for i, a in enumerate(ends) for b in ends[i+1:]):
+            (first, a, inner_a), (second, b, inner_b) = pair
+            span = np.subtract(b, a)
+            length = math.hypot(*span)
+            if first == second or not 4 <= length <= 18:
+                continue
+            direction = span / length
+            if (np.dot(np.subtract(a, inner_a), direction) < .96 * math.dist(a, inner_a)
+                    or np.dot(np.subtract(inner_b, b), direction) < .96 * math.dist(b, inner_b)):
+                continue
+            samples = np.rint(np.linspace(a, b, math.ceil(length) + 1)).astype(int)
+            if not all(2 <= x < width - 2 and 2 <= y < height - 2 for x, y in samples):
+                continue
+            support = [ink[y-2:y+3, x-2:x+3].any() for x, y in samples]
+            if np.mean(support) < .88 or any(not any(support[i:i+2]) for i in range(len(support)-1)):
+                continue
+            candidates.append({'edgeIds': [first, second], 'points': [a, b]})
+        if len(candidates) == 1:
+            gaps.extend(candidates)
+    return gaps
+
+
 def _recover_blue_terminal_dimensions(bgr, edges, annotations, document_model):
     """Recover a diagonal span from a visible blue tick to the end of its ink."""
     blue, green, red = bgr.astype(np.int16).transpose(2, 0, 1)
@@ -5664,6 +5704,7 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
            "exportPolicy":{"processingComplete":bool(processing_complete),"partialExports":"review-only-watermarked","referenceTrace":"editable-source-contours-not-semantic-pipes","centerlineTrace":"editable-open-source-ink-polylines-not-semantic-pipes","cadDraft":"structured-review-draft-until-engineering-validation","engineeringApprovalRequired":True},
            "image":{"width":w,"height":h},
            "documentModel":document_model,
+           "inkSupportedRouteGaps":_ink_supported_route_gaps(bgr, edges),
            "recognitionChannels":recognition_channels,
            "symbolCatalog":catalog_manifest(),
            "topologyDiagnostics":{**topology_diagnostics, "tJunctions": t_junction_diagnostics},

@@ -458,6 +458,24 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     });
   }
 
+  const pipesByGapId = new Map(pipes.map(pipe => [pipe.id, pipe]));
+  for (const gap of (Array.isArray(graph?.inkSupportedRouteGaps) ? graph.inkSupportedRouteGaps : [])) {
+    if (gap?.edgeIds?.length !== 2 || gap?.points?.length !== 2) continue;
+    const [first, second] = gap.edgeIds.map(id => pipesByGapId.get(primaryPipeIdsByEdge.get(String(id))));
+    const [a, b] = gap.points.map(value => point(value, width, height));
+    if (!a || !b || !first || !second || first === second ||
+        first.kind !== second.kind || first.diameter !== second.diameter ||
+        distance2d(a, b) < 4 || distance2d(a, b) > 18 ||
+        isExcludedStroke({ geometry: [a, b] })) continue;
+    const isEnd = (pipe, endpoint) => [pipe.points[0], pipe.points.at(-1)]
+      .some(candidate => distance2d(candidate, endpoint) <= .75);
+    if (!isEnd(first, a) || !isEnd(second, b)) continue;
+    const id = safeId(`ink_gap_${gap.edgeIds.join('_')}`, 'ink_gap');
+    if (usedPipeIds.has(id)) continue;
+    usedPipeIds.add(id);
+    pipes.push({ id, points: [a, b], kind: first.kind, name: '', diameter: '',
+      visible: true, source: 'ink-supported-gap', reviewOnly: false });
+  }
   const primaryStrokeSegments = pipes.filter(pipe => pipe.visible !== false && !pipe.reviewOnly)
     .flatMap(pipe => pipe.points.slice(1).map((end, index) => [pipe.points[index], end]));
   const inkRoutes = Array.isArray(graph?.inkRouteCandidates) ? graph.inkRouteCandidates : [];
@@ -831,7 +849,7 @@ export function normalizeManualCadProject(input, existing = null) {
     if (points.length < 2) continue;
     result.pipes.push({
       id: safeId(raw.id, 'pipe'),
-      source: ['qwen-ink-validated', 'ink-trace-assist', 'anchored-ink-branch'].includes(raw.source) ? raw.source : undefined,
+      source: ['qwen-ink-validated', 'ink-trace-assist', 'anchored-ink-branch', 'ink-supported-gap'].includes(raw.source) ? raw.source : undefined,
       traceMetrics: raw.source === 'ink-trace-assist' && Array.isArray(raw.traceMetrics) ? raw.traceMetrics.slice(0, 32).map(metric => ({
         inkSupport: Math.max(0, Math.min(1, num(metric?.inkSupport, 0))),
         lengthPx: Math.max(0, num(metric?.lengthPx, 0)),
