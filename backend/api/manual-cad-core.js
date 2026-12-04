@@ -344,8 +344,12 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const shortAmbiguousLoop = containsAmbiguousComponent && !routeHasManualEdge
       && routeNodeIds[0] === routeNodeIds.at(-1)
       && routeLength < Math.min(60, Math.min(width, height) * 0.065);
-    const reviewOnly = shortIsolated || shortSpur || shortAmbiguousLoop || (!modelPrimary && (topologyNeedsReview || unverifiedSketchRoute || containsAmbiguousComponent));
-    const reviewReason = shortIsolated || shortSpur || shortAmbiguousLoop
+    const supportedShortBranch = modelPrimary && routeEdges.every(edge =>
+      edge.cad_reason === 'supported-short-branch' && edge.ink_support >= .98 &&
+      edge.inkColor === 'dark' && edge.topology_network_candidate === true);
+    const shortNeedsReview = (shortIsolated || shortSpur) && !supportedShortBranch;
+    const reviewOnly = shortNeedsReview || shortAmbiguousLoop || (!modelPrimary && (topologyNeedsReview || unverifiedSketchRoute || containsAmbiguousComponent));
+    const reviewReason = shortNeedsReview || shortAmbiguousLoop
       ? 'Короткий штрих: подтвердите, что это участок газопровода.'
       : reviewOnly ? 'Кандидат маршрута из эскиза слесаря. Проверьте повороты, ответвления, разрывы и назначение перед включением в чистовой лист.' : '';
     pipes.push({
