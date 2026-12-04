@@ -123,6 +123,33 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       .map(label => label.bbox)
       .filter(box => box && box.h > 0 && box.h <= height * 0.06),
   ];
+  // Identify a handwritten list from a column of OCR row numbers and
+  // nearby text. Exclude only strokes wholly inside its supported bounds.
+  const tileLabels = (Array.isArray(graph?.annotations) ? graph.annotations : [])
+    .filter(label => label?.source === 'qwen3-vl' && label.verified === true &&
+      label.bbox && ['x', 'y', 'w', 'h'].every(key => Number.isFinite(label.bbox[key])));
+  const rowNumbers = tileLabels.filter(label => /^[1-9][0-9]?$/.test(label.text || '') &&
+    label.bbox.w > 0 && label.bbox.h >= label.bbox.w && label.bbox.h <= height * .07);
+  for (const seed of rowNumbers) {
+    const rows = rowNumbers.filter(row => Math.abs(row.bbox.x - seed.bbox.x) <= seed.bbox.w / 3)
+      .sort((a, b) => a.bbox.y - b.bbox.y);
+    if (rows[0] !== seed || rows.length < 5) continue;
+    const steps = rows.slice(1).map((row, i) => row.bbox.y - rows[i].bbox.y);
+    const sortedSteps = [...steps].sort((a, b) => a - b);
+    const spacing = sortedSteps[Math.floor(sortedSteps.length / 2)];
+    if (spacing < seed.bbox.w || steps.some(step => step < spacing / 2 || step > spacing * 1.65)) continue;
+    const textRows = rows.map(({ bbox }) => tileLabels.find(label =>
+      /[A-Za-zА-Яа-яЁё]{2}/u.test(label.text || '') &&
+      label.bbox.x >= bbox.x + bbox.w * .8 && label.bbox.x <= bbox.x + bbox.w * 2.5 &&
+      label.bbox.w >= bbox.w * 3 && Math.abs(label.bbox.y - bbox.y) <= spacing / 3
+    )).filter(Boolean);
+    if (new Set(textRows).size < 3) continue;
+    const x = seed.bbox.x - seed.bbox.w / 2;
+    const y = seed.bbox.y - spacing / 2;
+    const right = Math.max(...textRows.map(({ bbox }) => bbox.x + bbox.w)) + seed.bbox.w / 2;
+    const last = rows.at(-1).bbox;
+    noteBoxes.push({ x, y, w: right - x, h: last.y + last.h + spacing / 2 - y });
+  }
   const isListStroke = edge => Array.isArray(edge.geometry) && edge.geometry.length >= 2
     && edge.source !== 'manual' && edge.detector !== 'MANUAL' && noteBoxes.some(box => edge.geometry.every(point =>
       Array.isArray(point) && point[0] >= box.x && point[0] <= box.x + box.w
