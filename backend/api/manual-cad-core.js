@@ -647,8 +647,19 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   const dimensions = [];
   for (const dimension of (Array.isArray(documentModel.dimensions) ? documentModel.dimensions : [])) {
     if (!dimension) continue;
-    const inferred = dimension.kind === 'length'
-      ? lengthSpan(dimension, sourceLabelById.get(String(dimension.sourceAnnotationId))) : null;
+    const label = sourceLabelById.get(String(dimension.sourceAnnotationId));
+    let inferred = dimension.kind === 'length' ? lengthSpan(dimension, label) : null;
+    if (!inferred && dimension.kind === 'length' && dimension.state === 'review' && !label?.noteRow) {
+      const rasterA = point(dimension.rasterSpan?.a, width, height);
+      const rasterB = point(dimension.rasterSpan?.b, width, height);
+      const box = dimension.bbox;
+      if (rasterA && rasterB && rasterB[0] > rasterA[0] &&
+          box && [box.x, box.y, box.w, box.h].every(Number.isFinite)) {
+        const offset = (box.y + box.h / 2 - rasterA[1]) * (rasterB[0] - rasterA[0]) -
+          (box.x + box.w / 2 - rasterA[0]) * (rasterB[1] - rasterA[1]);
+        inferred = { a: rasterA, b: rasterB, side: offset > 0 ? -1 : 1 };
+      }
+    }
     const a = point(dimension.a ?? inferred?.a, width, height);
     const b = point(dimension.b ?? inferred?.b, width, height);
     const value = text(dimension.rawText || dimension.text, 60);

@@ -3273,6 +3273,74 @@ def _text_region_mask(shape: tuple[int, int], annotations: list[dict[str, Any]] 
             cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
     return mask
 
+def _recover_blue_terminal_dimensions(bgr, edges, annotations, document_model):
+    """Recover a diagonal span from a visible blue tick to the end of its ink."""
+    blue, green, red = bgr.astype(np.int16).transpose(2, 0, 1)
+    ink = (blue - red > 12) & (blue - green > 4)
+    height, width = ink.shape
+    annotation_by_id = {item.get('id'): item for item in annotations}
+
+    def hit(x, y, radius):
+        x, y = round(x), round(y)
+        return bool(
+            radius <= x < width - radius and radius <= y < height - radius
+            and ink[y-radius:y+radius+1, x-radius:x+radius+1].any()
+        )
+
+    for dimension in document_model.get('dimensions', []):
+        label = annotation_by_id.get(dimension.get('sourceAnnotationId'), {})
+        if (dimension.get('kind') != 'length' or dimension.get('state') != 'review'
+                or dimension.get('targetId') or not label.get('verified')
+                or dimension.get('confidence', 0) < .75
+                or not re.fullmatch(r'[1-9][0-9]{2,4}', str(dimension.get('rawText', '')))):
+            continue
+        box = label.get('bbox') or {}
+        if not all(isinstance(box.get(key), (int, float)) for key in ('x', 'y', 'w', 'h')):
+            continue
+        w, h = box['w'], box['h']
+        if not 16 <= w <= 180 or not .9 * w <= h <= 1.8 * w:
+            continue
+        center_x, center_y = box['x'] + w/2, box['y'] + h/2
+        spans = []
+        for edge in edges:
+            if edge.get('inkColor') != 'blue' or edge.get('ink_support', 0) < .95:
+                continue
+            points = edge.get('geometry') or []
+            if len(points) != 2:
+                continue
+            lower, start = sorted(points, key=lambda point: -point[1])
+            x, y = start
+            dx, dy = x - lower[0], lower[1] - y
+            if (dx < .5 * w or not .65 * dx <= dy <= 1.5 * dx
+                    or not .55*w <= center_x-x <= 1.15*w
+                    or abs(center_y-y) > .25*h):
+                continue
+            # A transverse tick anchors the lower end of the dimension.
+            if not all(hit(x + n*.7, y + n*.7, 1) for n in (-3, 3)):
+                continue
+            fits = []
+            for slope in np.arange(dy/dx - .1, dy/dx + .42, .02):
+                samples = [hit(x+step, y-step*slope, 1) for step in range(round(w*.95))]
+                gaps = [step for step in range(round(w*.48), len(samples)-5)
+                        if not any(samples[step:step+5])]
+                if not gaps:
+                    continue
+                stop = gaps[0]
+                if not .52*w <= stop <= .75*w or sum(samples[:stop]) < .97*stop:
+                    continue
+                fits.append((sum(hit(x+step, y-step*slope, 0) for step in range(stop)), stop, slope))
+            if fits:
+                # Close slopes can describe the same stroke. Spread in the
+                # endpoints means the crop did not establish one clear span.
+                best_support = max(score for score, _, _ in fits)
+                ends = [(x+stop-1, y-(stop-1)*slope)
+                        for score, stop, slope in fits if score >= best_support - 1]
+                if max(math.dist(ends[0], end) for end in ends) <= 5:
+                    spans.append([start, np.median(ends, axis=0).round(2).tolist()])
+        if len(spans) == 1:
+            dimension['rasterSpan'] = {'a': spans[0][0], 'b': spans[0][1]}
+
+
 def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Find long straight blue and neutral ink strokes without changing topology."""
     blue, green, red = cv2.split(bgr.astype(np.int16))
@@ -5561,6 +5629,7 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
     document_model, topology_diagnostics = attach_pipes_to_symbols(document_model)
     document_model, annotation_linking_diagnostics = link_annotations(document_model)
     document_model, engineering_validation = validate_engineering_model(document_model)
+    _recover_blue_terminal_dimensions(bgr, edges, annotations, document_model)
     drawing_template = build_drawing_template(reference_path=template_path)
     clean_layout, clean_layout_diagnostics = build_clean_layout(
         document_model, template=drawing_template, review_only=not processing_complete
