@@ -605,12 +605,54 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     }
   }
 
-  // Explicitly confirmed endpoints can become an editable dimension.
+  // A horizontal length caption may describe the straight run between
+  // two visible turns. Use the detected run endpoints without snapping pipes.
+  const lengthSpan = (dimension, label) => {
+    const box = dimension.bbox;
+    if (dimension.state !== 'review' || dimension.targetId || label?.noteRow ||
+        !Array.isArray(dimension.candidateTargetIds) || !box ||
+        ![box.x, box.y, box.w, box.h].every(Number.isFinite) ||
+        box.h <= 0 || box.w < box.h * 1.4 || dimension.confidence < 0.72 ||
+        !/^[1-9]\d{2,4}$/.test(dimension.rawText || '') ||
+        Number(dimension.rawText) !== dimension.value) return null;
+    const midpoint = [box.x + box.w / 2, box.y + box.h / 2];
+    const records = edgeRecords.filter(({ edge, points }) =>
+      points.length === 2 && primaryPipeIdsByEdge.has(String(edge.id)) &&
+      edge.ink_support >= 0.9 && edge.auto_joined_gap !== true && distance2d(...points) >= 24);
+    const candidateIds = new Set(dimension.candidateTargetIds.map(String));
+    const spans = [];
+    for (const { edge, points } of records) {
+      if (!candidateIds.has(String(edge.id))) continue;
+      const [a, b] = points[0][0] <= points[1][0] ? points : points.slice().reverse();
+      const dx = b[0] - a[0], dy = b[1] - a[1];
+      const length = Math.hypot(dx, dy);
+      if (Math.abs(dy) > dx * 0.25 || length < box.w * 1.4) continue;
+      const along = ((midpoint[0] - a[0]) * dx + (midpoint[1] - a[1]) * dy) / length;
+      const offset = ((midpoint[1] - a[1]) * dx - (midpoint[0] - a[0]) * dy) / length;
+      if (along < length * 0.2 || along > length * 0.8 ||
+          Math.abs(offset) < box.h * 0.6 || Math.abs(offset) > box.h * 2.5) continue;
+      const hasTurn = endpoint => records.some(({ edge: neighbor, points: ends }) => {
+        if (neighbor.id === edge.id) return false;
+        const [near, far] = distance2d(endpoint, ends[0]) <= distance2d(endpoint, ends[1])
+          ? ends : ends.slice().reverse();
+        if (distance2d(near, endpoint) > 8) return false;
+        const side = ((far[1] - near[1]) * dx - (far[0] - near[0]) * dy) / length;
+        return Math.abs(side) >= distance2d(near, far) * 0.8 && side * offset < 0;
+      });
+      if (hasTurn(a) && hasTurn(b)) spans.push([a, b]);
+    }
+    return spans.length === 1 ? spans[0] : null;
+  };
+
   const dimensions = [];
   for (const dimension of (Array.isArray(documentModel.dimensions) ? documentModel.dimensions : [])) {
-    const a = point(dimension?.a, width, height), b = point(dimension?.b, width, height);
-    const value = text(dimension?.rawText || dimension?.text, 60);
-    if (dimension?.state === 'confirmed' && dimension.kind === 'length'
+    if (!dimension) continue;
+    const inferred = dimension.kind === 'length'
+      ? lengthSpan(dimension, sourceLabelById.get(String(dimension.sourceAnnotationId))) : null;
+    const a = point(dimension.a ?? inferred?.[0], width, height);
+    const b = point(dimension.b ?? inferred?.[1], width, height);
+    const value = text(dimension.rawText || dimension.text, 60);
+    if ((dimension.state === 'confirmed' || inferred) && dimension.kind === 'length'
         && a && b && distance2d(a, b) >= 1 && value) {
       dimensions.push({ id: safeId(dimension.id, `dimension_${dimensions.length + 1}`), a, b, text: value });
       const labelIndex = labels.findIndex(label => label.id === dimension.sourceAnnotationId);
