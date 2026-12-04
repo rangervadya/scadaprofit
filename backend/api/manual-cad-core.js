@@ -639,7 +639,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
         const side = ((far[1] - near[1]) * dx - (far[0] - near[0]) * dy) / length;
         return Math.abs(side) >= distance2d(near, far) * 0.8 && side * offset < 0;
       });
-      if (hasTurn(a) && hasTurn(b)) spans.push([a, b]);
+      if (hasTurn(a) && hasTurn(b)) spans.push({ a, b, side: offset > 0 ? -1 : 1 });
     }
     return spans.length === 1 ? spans[0] : null;
   };
@@ -649,12 +649,14 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     if (!dimension) continue;
     const inferred = dimension.kind === 'length'
       ? lengthSpan(dimension, sourceLabelById.get(String(dimension.sourceAnnotationId))) : null;
-    const a = point(dimension.a ?? inferred?.[0], width, height);
-    const b = point(dimension.b ?? inferred?.[1], width, height);
+    const a = point(dimension.a ?? inferred?.a, width, height);
+    const b = point(dimension.b ?? inferred?.b, width, height);
     const value = text(dimension.rawText || dimension.text, 60);
     if ((dimension.state === 'confirmed' || inferred) && dimension.kind === 'length'
         && a && b && distance2d(a, b) >= 1 && value) {
-      dimensions.push({ id: safeId(dimension.id, `dimension_${dimensions.length + 1}`), a, b, text: value });
+      dimensions.push({ id: safeId(dimension.id, `dimension_${dimensions.length + 1}`), a, b, text: value,
+        ...(inferred && !dimension.a && !dimension.b ? { side: inferred.side } : {}),
+      });
       const labelIndex = labels.findIndex(label => label.id === dimension.sourceAnnotationId);
       if (labelIndex >= 0) labels.splice(labelIndex, 1);
       continue;
@@ -851,7 +853,9 @@ export function normalizeManualCadProject(input, existing = null) {
     const a = point(raw?.a, width, height), b = point(raw?.b, width, height);
     const value = text(raw?.text, 60);
     if (!a || !b || Math.hypot(a[0] - b[0], a[1] - b[1]) < 1 || !value) continue;
-    result.dimensions.push({ id: safeId(raw.id, 'dim'), a, b, text: value });
+    result.dimensions.push({ id: safeId(raw.id, 'dim'), a, b, text: value,
+      ...(raw.side === -1 || raw.side === 1 ? { side: raw.side } : {}),
+    });
   }
   return result;
 }
@@ -1017,9 +1021,11 @@ function sheetDimension(dim, map) {
   const length = Math.hypot(dx, dy);
   if (!length) return null;
   const offset = ([x, y], distance) => [x + dy / length * distance, y - dx / length * distance];
-  const start = offset(a, 3), end = offset(b, 3);
-  const position = offset([(a[0]+b[0])/2, (a[1]+b[1])/2], 4.2);
-  const lines = [[start,end], [offset(a,.5),offset(a,4)], [offset(b,.5),offset(b,4)],
+  // Keep inferred lengths on the side where the caption was found.
+  const side = dim.side === -1 ? -1 : 1;
+  const start = offset(a, 3 * side), end = offset(b, 3 * side);
+  const position = offset([(a[0]+b[0])/2, (a[1]+b[1])/2], 3 * side + 1.2);
+  const lines = [[start,end], [offset(a,.5 * side),offset(a,4 * side)], [offset(b,.5 * side),offset(b,4 * side)],
     ...[start,end].map(([x,y]) => [[x-.65,y-.65],[x+.65,y+.65]])];
   return { lines, position, angle: Math.atan2(dy,dx) * 180 / Math.PI };
 }
