@@ -628,6 +628,50 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   else if (Array.isArray(graph?.annotations)) graph.annotations.forEach((label, index) => addLabel(label, `ocr_${index + 1}`));
 
   const sourceLabelById = new Map(sourceLabels.map(label => [String(label.id), label]));
+  // Recover the missing end of a dark ink run only where the verified
+  // diameter sits above that extension and a visible perpendicular turn ends it.
+  const diameterExtensions = new Map();
+  const diameterInkExtension = (dimension, pipeIds) => {
+    const box = dimension.bbox;
+    if (!box || ![box.x, box.y, box.w, box.h].every(Number.isFinite) || box.h <= 0) return null;
+    const labelX = box.x + box.w / 2;
+    const labelY = box.y + box.h / 2;
+    const proposals = [];
+    for (const id of pipeIds) {
+      const pipe = pipesById.get(id);
+      if (!pipe || pipe.diameter) continue;
+      for (const [end, inside, prepend] of [
+        [pipe.points[0], pipe.points[1], true],
+        [pipe.points.at(-1), pipe.points.at(-2), false],
+      ]) {
+        const length = distance2d(end, inside);
+        if (length < 30 || Math.abs(end[1] - inside[1]) > length * .15) continue;
+        const sign = Math.sign(end[0] - inside[0]);
+        for (const run of inkRoutes) {
+          if (run?.review_only !== true || run.branch_candidate === true || run.ink_support !== 1 ||
+              run.points?.length !== 2 || isExcludedStroke({ geometry: run.points })) continue;
+          const [start, tip] = [...run.points].sort((a,b) => sign * (a[0] - b[0]));
+          const span = sign * (tip[0] - start[0]);
+          const extension = sign * (tip[0] - end[0]);
+          const labelOffset = sign * (labelX - end[0]);
+          if (span < 120 || Math.abs(tip[1] - start[1]) > span * .15 ||
+              extension < 25 || extension > 120 || labelOffset <= 10 || labelOffset >= extension - 10 ||
+              sign * (end[0] - start[0]) < 40) continue;
+          const yAt = x => start[1] + (tip[1] - start[1]) * (x - start[0]) / (tip[0] - start[0]);
+          if (Math.abs(end[1] - yAt(end[0])) > 4 ||
+              Math.abs(inside[1] - yAt(inside[0])) > 5 ||
+              yAt(labelX) - labelY < box.h || yAt(labelX) - labelY > box.h * 3) continue;
+          const hasTurn = inkRoutes.some(turn => turn?.branch_candidate === true &&
+            turn.ink_support === 1 && turn.points?.length === 2 &&
+            distance2d(...turn.points) >= 30 &&
+            Math.abs(turn.points[1][0] - turn.points[0][0]) <= distance2d(...turn.points) * .2 &&
+            turn.points.some(p => distance2d(p, tip) <= 5));
+          if (hasTurn && !isExcludedStroke({ geometry: [end, tip] })) proposals.push({ id, tip, end, prepend });
+        }
+      }
+    }
+    return proposals.length === 1 ? proposals[0] : null;
+  };
   const diameterAssignments = new Map();
   for (const dimension of (Array.isArray(documentModel.dimensions) ? documentModel.dimensions : [])) {
     const label = sourceLabelById.get(String(dimension?.sourceAnnotationId));
@@ -644,6 +688,12 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
         .map(id => primaryPipeIdsByEdge.get(id)).filter(Boolean);
       if (mappedCandidates.length >= 2 && new Set(mappedCandidates).size === 1) {
         [pipeId] = mappedCandidates;
+      } else {
+        const extension = diameterInkExtension(dimension, new Set(mappedCandidates));
+        if (extension) {
+          pipeId = extension.id;
+          diameterExtensions.set(pipeId, extension);
+        }
       }
     }
     if (!pipeId) continue;
@@ -656,6 +706,12 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     if (!pipe || (pipe.diameter && pipe.diameter !== value) ||
         assignments.some(assignment => assignment.value !== value)) continue;
     pipe.diameter = value;
+    const extension = diameterExtensions.get(pipeId);
+    if (extension) {
+      if (extension.prepend) pipe.points.unshift(extension.tip);
+      else pipe.points.push(extension.tip);
+      primaryStrokeSegments.push([extension.end, extension.tip]);
+    }
     const assignedIds = new Set(assignments.map(assignment => assignment.labelId));
     for (let index = labels.length - 1; index >= 0; index -= 1) {
       if (assignedIds.has(labels[index].id)) labels.splice(index, 1);
