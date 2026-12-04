@@ -3273,6 +3273,71 @@ def _text_region_mask(shape: tuple[int, int], annotations: list[dict[str, Any]] 
             cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
     return mask
 
+def _read_numbered_callouts(bgr, qwen_status):
+    """Propose circled numbers with visible leaders, then check the ink."""
+    timeout = 25.0
+    if not qwen_status.get('available') or not _analysis_has_qwen_budget(timeout, 0, 15):
+        return []
+    height, width = bgr.shape[:2]
+    try:
+        result, _, _ = _qwen_call(
+            Image.fromarray(bgr[:, :, ::-1]),
+            'Найди обведённые номера у трубопровода, от которых реально проведена линия '
+            'к конкретной точке на трубе. Игнорируй списки, легенду, размеры, и номера без линии. '
+            'Верни JSON {"callouts":[{"number":"7","box":[x1,y1,x2,y2],'
+            '"target":[x,y]}]}. box охватывает весь круг, target — конец линии на трубе. '
+            'Все координаты нормированы от 0 до 1000 по каждой оси. Если сомневаешься, пропусти.',
+            url=os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat').strip(),
+            model=qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct'),
+            timeout=timeout, max_edge=1600, num_predict=512,
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        _progress('CAD', f'Callout recognition unavailable: {str(error)[:140]}')
+        return []
+
+    def coords(value, length):
+        if not isinstance(value, list) or len(value) != length:
+            return None
+        if not all(type(v) in (float, int) and 0 <= v < 1000 for v in value):
+            return None
+        return [v * (width if i % 2 == 0 else height) / 1000 for i, v in enumerate(value)]
+
+    ink = bgr.min(axis=2) < 165
+
+    def has_ink(x, y, radius):
+        x, y = round(x), round(y)
+        return ink[max(0, y-radius):y+radius+1, max(0, x-radius):x+radius+1].any()
+
+    candidates = []
+    items = result.get('callouts')
+    for item in items[:30] if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        number = str(item.get('number', ''))
+        box = coords(item.get('box'), 4)
+        target = coords(item.get('target'), 2)
+        if not re.fullmatch(r'[1-9][0-9]{0,2}', number) or not box or not target:
+            continue
+        x1, y1, x2, y2 = box
+        rx, ry = (x2-x1)/2, (y2-y1)/2
+        if not 6 <= rx <= 36 or not .65*rx <= ry <= 1.55*rx:
+            continue
+        x, y = x1+rx, y1+ry
+        dx, dy = target[0]-x, target[1]-y
+        ratio = math.hypot(dx/rx, dy/ry)
+        if not 1.35 <= ratio <= 5:
+            continue
+        ring = [has_ink(x+rx*math.cos(angle), y+ry*math.sin(angle), 3)
+                for angle in np.linspace(0, 2*math.pi, 16, endpoint=False)]
+        if sum(ring) < 13:
+            continue
+        leader = [has_ink(x+t*dx, y+t*dy, 2) for t in np.linspace(1/ratio, 1, 16)]
+        if sum(leader) < 14:
+            continue
+        candidates.append({'number': number, 'position': [x, y], 'target': target})
+    return candidates
+
+
 def _ink_supported_route_gaps(bgr, edges):
     """Check the space between trimmed ends at an existing graph node."""
     height, width = bgr.shape[:2]
@@ -5705,6 +5770,7 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
            "image":{"width":w,"height":h},
            "documentModel":document_model,
            "inkSupportedRouteGaps":_ink_supported_route_gaps(bgr, edges),
+           "numberedCalloutCandidates":_read_numbered_callouts(bgr, ocr_status.get("qwen", {})),
            "recognitionChannels":recognition_channels,
            "symbolCatalog":catalog_manifest(),
            "topologyDiagnostics":{**topology_diagnostics, "tJunctions": t_junction_diagnostics},

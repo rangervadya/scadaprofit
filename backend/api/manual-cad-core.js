@@ -771,6 +771,33 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   }
 
   const incomplete = graph?.complete === false || graph?.analysisStatus === 'incomplete';
+  const calloutCandidates = Array.isArray(graph?.numberedCalloutCandidates)
+    ? graph.numberedCalloutCandidates.slice(0, 30) : [];
+  for (const candidate of calloutCandidates) {
+    const number = String(candidate?.number ?? '');
+    const center = point(candidate?.position, width, height);
+    const target = point(candidate?.target, width, height);
+    if (!/^[1-9][0-9]{0,2}$/.test(number) || !center || !target ||
+        calloutCandidates.filter(item => String(item?.number) === number).length !== 1 ||
+        symbols.some(symbol => symbol.type === 'callout' && symbol.label === number) ||
+        [center, target].some(([x, y]) => noteBoxes.some(box =>
+          x >= box.x && x <= box.x + box.w && y >= box.y && y <= box.y + box.h))) continue;
+
+    const nearby = primaryStrokeSegments.flatMap(([a, b]) => {
+      const length = distance2d(a, b);
+      if (length < 8) return [];
+      const ux = (b[0] - a[0]) / length, uy = (b[1] - a[1]) / length;
+      const offset = Math.min(length, Math.max(0, (target[0] - a[0]) * ux + (target[1] - a[1]) * uy));
+      const projected = [a[0] + offset * ux, a[1] + offset * uy];
+      const distance = distance2d(target, projected);
+      return distance <= 4 ? [{ projected, distance }] : [];
+    }).sort((a, b) => a.distance - b.distance);
+    const best = nearby[0];
+    if (!best || nearby.some(item => distance2d(item.projected, best.projected) > 2)) continue;
+    symbols.push({ id: `ocr_callout_${number}`, type: 'callout', label: number,
+      x: center[0], y: center[1], rotation: 0, scale: 1, leaderTarget: best.projected });
+  }
+
   const noteParts = [
     `Автоматический черновик по подготовленному изображению. Основных непрерывных маршрутов: ${pipes.filter(pipe => !pipe.reviewOnly).length}; кандидатов для ручной проверки: ${pipes.filter(pipe => pipe.reviewOnly).length}. При наличии топологических меток основной слой ограничен подтверждённой сетью; неоднозначные, непроверенные и короткие изолированные штрихи сохранены отдельно и не попадут в чистовой экспорт без подтверждения.`,
     'Пересечения автоматически не соединяются. Распознанные числа без подтверждённых границ участка сохранены как текст. Неизвестные символы не классифицированы.',
