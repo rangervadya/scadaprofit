@@ -762,7 +762,9 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
         : 'Тип знака не определён. Сверьте его с исходным эскизом.';
     symbols.push({
       id: safeId(raw.id, `symbol_${symbols.length + 1}`),
-      type: isClassified ? rawType : automatic ? suggested : 'unknown', x, y, rotation: num(raw.rotation, 0), label: '', scale: 1,
+      type: isClassified ? rawType : automatic ? suggested : 'unknown', x, y, rotation: num(raw.rotation, 0),
+      label: isClassified && rawType === 'callout' ? text(raw.label, 80) : '', scale: 1,
+      ...(isClassified && rawType === 'callout' ? { leaderTarget: raw.leaderTarget } : {}),
       reviewOnly: !isClassified, reviewReason,
       confidence: Math.max(0, Math.min(1, num(automatic ? best.score : raw.confidence, 0)))
     });
@@ -880,7 +882,9 @@ export function normalizeManualCadProject(input, existing = null) {
     const p = point([raw?.x, raw?.y], width, height);
     const type = String(raw?.type || 'valve');
     if (!p || !SYMBOL_TYPES.has(type)) continue;
+    const leaderTarget = type === 'callout' ? point(raw.leaderTarget, width, height) : null;
     result.symbols.push({
+      ...(leaderTarget ? { leaderTarget } : {}),
       id: safeId(raw.id, 'sym'), type, x: p[0], y: p[1],
       rotation: ((num(raw.rotation) % 360) + 360) % 360,
       label: text(raw.label, 80), scale: Math.max(0.5, Math.min(4, num(raw.scale, 1))),
@@ -923,7 +927,10 @@ function fmt(value) { return (Math.round(Number(value) * 1000) / 1000).toString(
 function collectBounds(project, { includeReview = false } = {}) {
   const pts = [];
   for (const pipe of project.pipes) if (includeReview || pipe.reviewOnly !== true) pts.push(...pipe.points);
-  for (const item of project.symbols) pts.push([item.x, item.y]);
+  for (const item of project.symbols) {
+    pts.push([item.x, item.y]);
+    if (item.leaderTarget) pts.push(item.leaderTarget);
+  }
   for (const item of project.labels) pts.push([item.x, item.y]);
   for (const item of project.dimensions) pts.push(item.a, item.b);
   if (!pts.length) return { minX: 0, minY: 0, maxX: project.width, maxY: project.height };
@@ -987,6 +994,17 @@ function lpgCadPageMap(project, options = {}) {
   };
 }
 
+function calloutLeader(symbol, center, target, size) {
+  if (symbol.type !== 'callout' || !target) return null;
+  const [dx, dy] = [target[0] - center[0], target[1] - center[1]];
+  const angle = symbol.rotation * Math.PI / 180;
+  const localX = dx * Math.cos(angle) + dy * Math.sin(angle);
+  const localY = -dx * Math.sin(angle) + dy * Math.cos(angle);
+  const ratio = Math.max(Math.abs(localX) / (size * 1.45), Math.abs(localY) / size);
+  if (ratio <= 1) return null;
+  return [[center[0] + dx / ratio, center[1] + dy / ratio], target];
+}
+
 function symbolMarkup(symbol, map) {
   const [x, y] = map([symbol.x, symbol.y]);
   const s = Math.max(1.8, Math.min(4.5, 2.4 * symbol.scale));
@@ -1007,7 +1025,11 @@ function symbolMarkup(symbol, map) {
   if (symbol.type === 'filter') body = `<path d="M ${-s * 1.25} ${-s} L ${s * 1.25} ${-s} L ${s * 1.25} ${s} L ${-s * 1.25} ${s} Z" ${common}/><path d="M ${-s} ${s} L ${s} ${-s}" stroke="#111" stroke-width="0.18"/>`;
   if (symbol.type === 'unknown') body = `<circle r="${s * 1.35}" fill="#fff7ed" stroke="#d97706" stroke-width="0.18" stroke-dasharray="1.2 0.9"/><text y="${s * 0.35}" text-anchor="middle" font-size="${s * 1.1}" fill="#b45309" stroke="none">?</text>`;
   if (symbol.type === 'callout') body = `<rect x="${-s * 1.45}" y="${-s}" width="${s * 2.9}" height="${s * 2}" ${common}/><text y="${s * 0.43}" text-anchor="middle" font-size="${s * 1.05}" font-weight="700" fill="#111" stroke="none">${esc(symbol.label || '')}</text>`;
-  return `<g id="${esc(symbol.id || `symbol-${Math.round(symbol.x)}-${Math.round(symbol.y)}`)}" data-symbol-type="${esc(symbol.type)}" transform="translate(${fmt(x)} ${fmt(y)}) rotate(${fmt(symbol.rotation)})">${body}${symbol.label && symbol.type !== 'callout' ? `<text x="0" y="${fmt(s * 2.7)}" text-anchor="middle" font-size="2.1" fill="#111" stroke="none">${esc(symbol.label)}</text>` : ''}</g>`;
+  const leader = calloutLeader(symbol, [x, y], symbol.leaderTarget && map(symbol.leaderTarget), s);
+  const leaderMarkup = leader
+    ? `<path d="M ${leader[0].map(fmt).join(' ')} L ${leader[1].map(fmt).join(' ')}" fill="none" stroke="#111" stroke-width="0.2"/>`
+    : '';
+  return `${leaderMarkup}<g id="${esc(symbol.id || `symbol-${Math.round(symbol.x)}-${Math.round(symbol.y)}`)}" data-symbol-type="${esc(symbol.type)}" transform="translate(${fmt(x)} ${fmt(y)}) rotate(${fmt(symbol.rotation)})">${body}${symbol.label && symbol.type !== 'callout' ? `<text x="0" y="${fmt(s * 2.7)}" text-anchor="middle" font-size="2.1" fill="#111" stroke="none">${esc(symbol.label)}</text>` : ''}</g>`;
 }
 
 export function renderManualCadSvg(rawProject, { includeReview = false } = {}) {
@@ -1252,8 +1274,11 @@ function addDxfCircle(out, layer, p, radius) {
   out.push('0','CIRCLE','8',layer,'10',dxfNumber(p[0]),'20',dxfNumber(p[1]),'30','0','40',dxfNumber(radius));
 }
 
-function drawDxfSymbol(out, symbol, center) {
+function drawDxfSymbol(out, symbol, center, target) {
   const size = Math.max(1.8, Math.min(4.5, 2.4 * symbol.scale));
+  const flipY = ([x, y]) => [x, -y];
+  const leader = calloutLeader(symbol, flipY(center), target && flipY(target), size);
+  if (leader) addDxfLine(out, 'SYMBOLS', ...leader.map(flipY));
   const radians = symbol.rotation * Math.PI / 180;
   const cos = Math.cos(radians), sin = Math.sin(radians);
   const point = ([x, y]) => [center[0] + size * (x*cos - y*sin), center[1] - size * (x*sin + y*cos)];
@@ -1310,7 +1335,8 @@ export function renderManualCadDxf(rawProject) {
   for (const junction of project.junctions) addDxfCircle(out, 'JUNCTIONS', dxfPoint([junction.x, junction.y]), 0.7);
   for (const symbol of project.symbols) {
     if (symbol.reviewOnly || symbol.type === 'unknown') continue;
-    drawDxfSymbol(out, symbol, dxfPoint([symbol.x, symbol.y]));
+    drawDxfSymbol(out, symbol, dxfPoint([symbol.x, symbol.y]),
+      symbol.leaderTarget && dxfPoint(symbol.leaderTarget));
   }
   for (const label of project.labels.filter(label => !label.reviewOnly)) {
     const p = dxfPoint([label.x, label.y]);
@@ -1391,7 +1417,8 @@ function renderLpgCadR1Dxf(project) {
   for (const junction of project.junctions) addDxfCircle(out, 'JUNCTIONS', toDxf([junction.x, junction.y]), 0.32);
   for (const symbol of project.symbols) {
     if (symbol.reviewOnly || symbol.type === 'unknown') continue;
-    drawDxfSymbol(out, symbol, toDxf([symbol.x, symbol.y]));
+    drawDxfSymbol(out, symbol, toDxf([symbol.x, symbol.y]),
+      symbol.leaderTarget && toDxf(symbol.leaderTarget));
   }
   for (const label of project.labels.filter(label => !label.reviewOnly)) addDxfText(out, 'TEXT', label.text, toDxf([label.x,label.y]), label.size * scale, label.anchor, label.rotation, 15);
   for (const dim of project.dimensions) {
