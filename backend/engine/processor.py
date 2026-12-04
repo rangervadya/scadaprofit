@@ -3273,101 +3273,104 @@ def _text_region_mask(shape: tuple[int, int], annotations: list[dict[str, Any]] 
             cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
     return mask
 
-def _read_callout_tile(bgr, qwen_status):
-    """Propose circled numbers with visible leaders, then check the ink."""
-    timeout = 25.0
-    if not qwen_status.get('available') or not _analysis_has_qwen_budget(timeout, 0, 15):
-        return []
+def _callout_ring_boxes(bgr):
+    """Find compact enclosed marks using contours of the scan ink."""
     height, width = bgr.shape[:2]
-    image = Image.fromarray(bgr[:, :, ::-1])
-    factor = min(2, 1500 / max(width, height))
-    if factor > 1:
-        image = image.resize((round(width * factor), round(height * factor)), Image.Resampling.BICUBIC)
-    try:
-        result, _, _ = _qwen_call(
-            image,
-            'Найди обведённые номера у трубопровода, от которых реально проведена линия '
-            'к конкретной точке на трубе. Линия может быть бледной, короткой или наклонной. '
-            'Игнорируй списки, легенду, размеры и номера без линии. '
-            'Верни JSON {"callouts":[{"number":"7","box":[x1,y1,x2,y2],'
-            '"target":[x,y]}]}. box охватывает весь круг, target — конец линии на трубе. '
-            'Все координаты нормированы от 0 до 1000 по каждой оси. Если сомневаешься, пропусти.',
-            url=os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat').strip(),
-            model=qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct'),
-            timeout=timeout, max_edge=1600, num_predict=512,
-        )
-    except (OSError, ValueError, RuntimeError) as error:
-        _progress('CAD', f'Callout recognition unavailable: {str(error)[:140]}')
+    ink = (bgr.min(axis=2) < 178).astype(np.uint8)
+    closed = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    contours, hierarchy = cv2.findContours(closed, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hierarchy is None:
         return []
-
-    def coords(value, length):
-        if not isinstance(value, list) or len(value) != length:
-            return None
-        if not all(type(v) in (float, int) and 0 <= v < 1000 for v in value):
-            return None
-        return [v * (width if i % 2 == 0 else height) / 1000 for i, v in enumerate(value)]
-
-    ink = bgr.min(axis=2) < 165
-
-    def has_ink(x, y, radius):
-        x, y = round(x), round(y)
-        return ink[max(0, y-radius):y+radius+1, max(0, x-radius):x+radius+1].any()
-
-    candidates = []
-    items = result.get('callouts')
-    for item in items[:30] if isinstance(items, list) else []:
-        if not isinstance(item, dict):
+    boxes = []
+    limit = min(74, min(height, width) * .09)
+    for contour, relation in zip(contours, hierarchy[0]):
+        if relation[3] < 0:
             continue
-        number = str(item.get('number', ''))
-        box = coords(item.get('box'), 4)
-        target = coords(item.get('target'), 2)
-        if not re.fullmatch(r'[1-9][0-9]{0,2}', number) or not box or not target:
+        x, y, w, h = cv2.boundingRect(contour)
+        if not (16 <= w <= limit and 16 <= h <= limit and .64 <= w/h <= 1.55):
             continue
-        x1, y1, x2, y2 = box
-        rx, ry = (x2-x1)/2, (y2-y1)/2
-        if not 6 <= rx <= 36 or not .65*rx <= ry <= 1.55*rx:
-            continue
-        x, y = x1+rx, y1+ry
-        dx, dy = target[0]-x, target[1]-y
-        ratio = math.hypot(dx/rx, dy/ry)
-        if not 1.35 <= ratio <= 5:
-            continue
-        ring = [has_ink(x+rx*math.cos(angle), y+ry*math.sin(angle), 3)
-                for angle in np.linspace(0, 2*math.pi, 16, endpoint=False)]
-        if sum(ring) < 13:
-            continue
-        leader = [has_ink(x+t*dx, y+t*dy, 2) for t in np.linspace(1/ratio, 1, 16)]
-        if sum(leader) < 14:
-            continue
-        candidates.append({'number': number, 'position': [x, y], 'target': target})
-    _progress('CAD', f'Callout crop: proposed={len(items) if isinstance(items, list) else 0}, accepted={len(candidates)}')
-    return candidates
+        compactness = cv2.contourArea(contour) / (w*h)
+        if .57 <= compactness <= .91:
+            boxes.append((x, y, w, h, compactness))
+    return boxes
 
 
-def _read_numbered_callouts(bgr, qwen_status):
-    """Read overlapping crops and return points in source-image coordinates."""
-    height, width = bgr.shape[:2]
+def _ring_leader_target(box, edges):
+    """Follow an observed outward segment to an independently detected pipe."""
+    x, y, w, h, _ = box
+    center = (x+w/2, y+h/2)
+    radius = max(w, h)/2
+    pipes = []
+    leaders = []
+    for edge in edges:
+        points = edge.get('geometry')
+        if not points or len(points) != 2 or edge.get('ink_support', 0) < .9:
+            continue
+        a, b = points
+        length = math.dist(a, b)
+        if edge.get('cad_include') and length >= 25:
+            pipes.append((edge['id'], a, b))
+        if not 10 <= length <= radius * 4:
+            continue
+        near, far = sorted(points, key=lambda point: math.dist(center, point))
+        near_dist, far_dist = math.dist(center, near), math.dist(center, far)
+        if .7*radius <= near_dist <= 1.45*radius and far_dist >= near_dist + .85*length:
+            leaders.append((edge['id'], near, far))
+    targets = []
+    for leader_id, near, far in leaders:
+        direction = np.subtract(far, near)
+        for pipe_id, a, b in pipes:
+            if leader_id == pipe_id or _point_to_segment_distance(far, a, b) > 4:
+                continue
+            pipe_direction = np.subtract(b, a)
+            cosine = abs(np.dot(direction, pipe_direction)) / (math.dist(near, far)*math.dist(a, b))
+            if cosine < .94:
+                targets.append(far)
+    if targets and all(math.dist(targets[0], target) <= 3 for target in targets):
+        return targets[0]
+    return None
+
+
+def _read_numbered_callouts(bgr, qwen_status, edges=(), diagnostics=None):
     if not qwen_status.get('available'):
         return []
-    if min(width, height) < 280:
-        return _read_callout_tile(bgr, qwen_status)
-    tile_width = math.ceil(width * .65)
-    tile_height = math.ceil(height * .65)
-    candidates = []
-    for left, top in ((0, 0), (0, height - tile_height),
-                      (width - tile_width, 0), (width - tile_width, height - tile_height)):
+    height, width = bgr.shape[:2]
+    boxes = _callout_ring_boxes(bgr)
+    proposals = [(box, _ring_leader_target(box, edges)) for box in boxes]
+    proposals.sort(key=lambda item: (item[1] is None, -item[0][2]*item[0][3]))
+    markers, candidates = [], []
+    for box, target in proposals[:6]:
         if not _analysis_has_qwen_budget(25.0, 0, 15):
-            _progress('CAD', 'Remaining callout crops skipped: job time budget')
+            _progress('CAD', 'Remaining callout rings skipped: job time budget')
             break
-        crop = bgr[top:top + tile_height, left:left + tile_width]
-        for item in _read_callout_tile(crop, qwen_status):
-            position = [item['position'][0] + left, item['position'][1] + top]
-            target = [item['target'][0] + left, item['target'][1] + top]
-            if any(existing['number'] == item['number']
-                   and math.dist(existing['position'], position) <= 8
-                   and math.dist(existing['target'], target) <= 4 for existing in candidates):
-                continue
-            candidates.append({**item, 'position': position, 'target': target})
+        x, y, w, h, _ = box
+        padding = max(5, round(max(w, h)*.2))
+        left, top = max(0, x-padding), max(0, y-padding)
+        right, bottom = min(width, x+w+padding), min(height, y+h+padding)
+        crop = Image.fromarray(bgr[top:bottom, left:right, ::-1])
+        crop = crop.resize((crop.width*6, crop.height*6), Image.Resampling.BICUBIC)
+        try:
+            result, _, _ = _qwen_call(
+                crop,
+                'Прочитай только цифру или число внутри рукописного круга. '
+                'Верни JSON {"number":"цифры"}. Если числа нет или оно не читается, верни {"number":""}.',
+                url=os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat').strip(),
+                model=qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct'),
+                timeout=25.0, max_edge=640, num_predict=128,
+            )
+        except (OSError, ValueError, RuntimeError) as error:
+            _progress('CAD', f'Callout number crop unavailable: {str(error)[:140]}')
+            continue
+        number = str(result.get('number', '')).strip()
+        if not re.fullmatch(r'[1-9][0-9]{0,2}', number):
+            continue
+        marker = {'number': number, 'position': [x+w/2, y+h/2]}
+        markers.append(marker)
+        if target is not None:
+            candidates.append({**marker, 'target': target})
+    if diagnostics is not None:
+        diagnostics.update(rings=len(boxes), markers=markers)
+    _progress('CAD', f'Callout rings: detected={len(boxes)}, numbers={len(markers)}, linked={len(candidates)}')
     return candidates
 
 
@@ -5793,6 +5796,8 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
     timings_ms['structured_model_and_final_export'] = round((export_finished - stage_started) * 1000.0, 1)
     timings_ms['total_through_final_dxf'] = round((export_finished - job_started) * 1000.0, 1)
     _progress('EXPORT', f'Final CAD exports written in {timings_ms["total_through_final_dxf"]:.1f} ms from analysis start')
+    callout_diagnostics = {}
+    numbered_callouts = _read_numbered_callouts(bgr, ocr_status.get("qwen", {}), edges, callout_diagnostics)
     graph={"schema":"cad-reconstruction-graph/1.2","status":"needs_review","analysisStatus":"complete" if processing_complete else "incomplete","complete":processing_complete,"incompleteReasons":incomplete_reasons,
            "inkRouteCandidates":_long_blue_ink_routes(bgr, [
                block['bbox'] for block in ocr_status.get('qwen', {}).get('block_diagnostics', [])
@@ -5803,7 +5808,8 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
            "image":{"width":w,"height":h},
            "documentModel":document_model,
            "inkSupportedRouteGaps":_ink_supported_route_gaps(bgr, edges),
-           "numberedCalloutCandidates":_read_numbered_callouts(bgr, ocr_status.get("qwen", {})),
+           "numberedCalloutCandidates":numbered_callouts,
+           "numberedCalloutDiagnostics":callout_diagnostics,
            "recognitionChannels":recognition_channels,
            "symbolCatalog":catalog_manifest(),
            "topologyDiagnostics":{**topology_diagnostics, "tJunctions": t_junction_diagnostics},
