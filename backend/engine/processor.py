@@ -3342,6 +3342,7 @@ def _ring_leader_target(box, edges):
     radius = max(w, h)/2
     pipes = []
     leaders = []
+    blue_strokes = []
     for edge in edges:
         points = edge.get('geometry')
         if not points or len(points) != 2 or edge.get('ink_support', 0) < .9:
@@ -3352,12 +3353,15 @@ def _ring_leader_target(box, edges):
             pipes.append((edge['id'], a, b))
         if not 10 <= length <= radius * 4:
             continue
+        is_blue_leader = edge.get('inkColor') == 'blue' and edge.get('cad_include') is False
+        if is_blue_leader:
+            blue_strokes.append((edge['id'], a, b))
         near, far = sorted(points, key=lambda point: math.dist(center, point))
         near_dist, far_dist = math.dist(center, near), math.dist(center, far)
         if .7*radius <= near_dist <= 1.45*radius and far_dist >= near_dist + .85*length:
-            leaders.append((edge['id'], near, far))
+            leaders.append((edge['id'], near, far, is_blue_leader))
     targets = []
-    for leader_id, near, far in leaders:
+    for leader_id, near, far, _ in leaders:
         direction = np.subtract(far, near)
         for pipe_id, a, b in pipes:
             if leader_id == pipe_id or _point_to_segment_distance(far, a, b) > 4:
@@ -3366,6 +3370,24 @@ def _ring_leader_target(box, edges):
             cosine = abs(np.dot(direction, pipe_direction)) / (math.dist(near, far)*math.dist(a, b))
             if cosine < .94:
                 targets.append(far)
+    if targets:
+        return targets[0] if all(math.dist(targets[0], target) <= 3 for target in targets) else None
+
+    # A handwritten leader can turn before reaching a pipe end. Accept one
+    # documented turn only, with both pieces present as blue non-pipe strokes.
+    for leader_id, _, far, is_blue_leader in leaders:
+        if not is_blue_leader:
+            continue
+        for stroke_id, a, b in blue_strokes:
+            if stroke_id == leader_id or _point_to_segment_distance(far, a, b) > 2.5:
+                continue
+            for endpoint in (a, b):
+                if math.dist(endpoint, far) < 5 or math.dist(center, endpoint) < math.dist(center, far) - radius * .25:
+                    continue
+                for _, start, end in pipes:
+                    terminal = min((start, end), key=lambda point: math.dist(endpoint, point))
+                    if math.dist(endpoint, terminal) <= 3:
+                        targets.append(terminal)
     if targets and all(math.dist(targets[0], target) <= 3 for target in targets):
         return targets[0]
     return None
