@@ -3639,6 +3639,113 @@ def _recover_linked_length_from_leader(bgr, annotations, document_model):
         dimension['rasterSpan'] = {'a': list(a), 'b': list(b)}
 
 
+def _recover_diagonal_length_closeups(bgr, edges, annotations, document_model, qwen_status):
+    """Retry a clipped diagonal length after finding one supported alternative edge."""
+    if not qwen_status.get('available'):
+        return
+    chat_url = os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat').strip()
+    if not chat_url.endswith('/api/chat'):
+        return
+    url = chat_url[:-len('/api/chat')] + '/api/generate'
+    model = qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct')
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    ink = cv2.erode(gray, np.ones((5, 5), dtype=np.uint8)) < 145
+    height, width = gray.shape
+    labels = {str(item.get('id')): item for item in annotations}
+    segments = {}
+    for edge in edges:
+        geometry = edge.get('geometry') or []
+        if len(geometry) != 2:
+            continue
+        a, b = sorted(geometry)
+        if b[0] > a[0]:
+            segments[str(edge.get('id'))] = (np.asarray(a), np.asarray(b))
+
+    def support(points):
+        xs, ys = np.rint(points).astype(int).T
+        if not ((xs >= 0) & (xs < width) & (ys >= 0) & (ys < height)).all():
+            return None
+        return float(ink[ys, xs].mean())
+
+    attempts = 0
+    for dimension in document_model.get('dimensions', []):
+        target_id = str(dimension.get('targetId'))
+        label = labels.get(str(dimension.get('sourceAnnotationId')), {})
+        raw = str(dimension.get('rawText', ''))
+        if (dimension.get('kind') != 'length' or dimension.get('state') != 'primary'
+                or dimension.get('a') or dimension.get('b') or dimension.get('rasterSpan')
+                or target_id not in segments or label.get('noteRow')
+                or (re.fullmatch(r'[1-9][0-9]{2,4}', raw) and dimension.get('value') == int(raw))):
+            continue
+        box = dimension.get('bbox') or {}
+        values = [box.get(key) for key in ('x', 'y', 'w', 'h')]
+        if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in values):
+            continue
+        x, y, w, h = values
+        if not (16 <= w <= 55 and .7*w <= h <= 1.5*w):
+            continue
+        center = np.array([x+w/2, y+h/2])
+        start, end = segments[target_id]
+        dx, dy = end-start
+        if not .65*dx <= -dy <= 1.5*dx:
+            continue
+        original_support = support(np.linspace(start, end, 100))
+        if original_support is None or original_support > .8:
+            continue
+        candidates = []
+        for edge_id, (a, b) in segments.items():
+            if edge_id == target_id or math.dist(a, start) > 4:
+                continue
+            delta = b-a
+            length = math.hypot(*delta)
+            if not (2.5*w <= length <= 7*w and .65*delta[0] <= -delta[1] <= 1.5*delta[0]):
+                continue
+            direction = delta/length
+            offset = center-a
+            along = float(np.dot(offset, direction))
+            across = float(direction[0]*offset[1] - direction[1]*offset[0])
+            if not (.05*length <= along <= .5*length and .35*w <= across <= 1.8*w):
+                continue
+            body = support(np.linspace(a, b, 100))
+            terminal = support(b + np.arange(-8, 0)[:, None]*direction)
+            beyond = support(b + np.arange(6, 24)[:, None]*direction)
+            if body is not None and terminal is not None and beyond is not None:
+                if body >= .94 and terminal >= .75 and beyond <= .15:
+                    candidates.append((edge_id, a, b, direction))
+        if len(candidates) != 1:
+            continue
+        if attempts >= 2 or not _analysis_has_qwen_budget(20, 0, 5):
+            break
+        attempts += 1
+        edge_id, a, b, direction = candidates[0]
+        angle = math.degrees(math.atan2(direction[1], direction[0]))
+        scale = 3
+        matrix = cv2.getRotationMatrix2D(tuple(center), angle, scale)
+        matrix[:, 2] += np.array([.95*w, .55*h])*scale-center
+        crop = cv2.warpAffine(bgr, matrix, (round(4*w*scale), round(1.2*h*scale)),
+                              borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))
+        ok, png = cv2.imencode('.png', crop)
+        if not ok:
+            continue
+        payload = {
+            'model': model, 'stream': False,
+            'prompt': 'Прочитай одно рукописное число на изображении. Ответь только цифрами. Если число неразборчиво, ответь НЕЧИТАЕМО.',
+            'images': [base64.b64encode(png.tobytes()).decode('ascii')],
+            'options': {'temperature': 0},
+        }
+        try:
+            request = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                             headers={'Content-Type': 'application/json'})
+            with urllib.request.urlopen(request, timeout=20) as response:
+                reading = str(json.load(response).get('response', '')).strip()
+        except (OSError, ValueError):
+            continue
+        if not re.fullmatch(r'[1-9][0-9]{2,4}', reading):
+            continue
+        dimension.update(state='review', targetId=edge_id, rawText=reading, text=reading,
+                         value=int(reading), rasterSpan={'a': a.tolist(), 'b': b.tolist()})
+
+
 def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Find long straight blue and neutral ink strokes without changing topology."""
     blue, green, red = cv2.split(bgr.astype(np.int16))
@@ -5929,6 +6036,7 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
     document_model, engineering_validation = validate_engineering_model(document_model)
     _recover_blue_terminal_dimensions(bgr, edges, annotations, document_model)
     _recover_linked_length_from_leader(bgr, annotations, document_model)
+    _recover_diagonal_length_closeups(bgr, edges, annotations, document_model, ocr_status.get("qwen", {}))
     drawing_template = build_drawing_template(reference_path=template_path)
     clean_layout, clean_layout_diagnostics = build_clean_layout(
         document_model, template=drawing_template, review_only=not processing_complete
