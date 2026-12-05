@@ -3544,6 +3544,68 @@ def _recover_blue_terminal_dimensions(bgr, edges, annotations, document_model):
             dimension['rasterSpan'] = {'a': spans[0][0], 'b': spans[0][1]}
 
 
+def _recover_linked_length_from_leader(bgr, annotations, document_model):
+    """Use a short leader and continuous raster ink to recover an unplaced length."""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    ink = cv2.erode(gray, np.ones((3, 3), dtype=np.uint8)) < 125
+    height, width = ink.shape
+    labels = {str(item.get('id')): item for item in annotations}
+    recovered = []
+    for dimension in document_model.get('dimensions', []):
+        raw = str(dimension.get('rawText', ''))
+        label = labels.get(str(dimension.get('sourceAnnotationId')), {})
+        if (dimension.get('kind') != 'length' or dimension.get('state') != 'primary'
+                or not dimension.get('targetId') or dimension.get('a') or dimension.get('b')
+                or label.get('noteRow') or not re.fullmatch(r'[1-9][0-9]{2,4}', raw)
+                or dimension.get('value') != int(raw)):
+            continue
+        box = dimension.get('bbox') or {}
+        values = [box.get(key) for key in ('x', 'y', 'w', 'h')]
+        if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in values):
+            continue
+        x, y, w, h = map(round, values)
+        if not (16 <= w <= 100 and 10 <= h <= 55 and w >= 1.4 * h):
+            continue
+
+        # A near-vertical leader must touch the ink of the span below the label.
+        xs = np.arange(max(4, x - 3*w), min(width - 4, x + 3*w))
+        if not len(xs):
+            continue
+        fits = []
+        for leader_x in range(max(x, int(xs[0])), min(x+w, int(xs[-1])+1)):
+            for leader_y in range(max(6, y+h), min(height, y+h+max(8, h//2)+1)):
+                if ink[leader_y-6:leader_y, leader_x].sum() < 5:
+                    continue
+                center = leader_x - xs[0]
+                for slope in np.arange(-.23, .231, .01):
+                    ys = np.rint(leader_y + slope*(xs-leader_x)).astype(int)
+                    valid = (ys >= 10) & (ys < height - 10)
+                    row = valid & ink[np.clip(ys, 0, height-1), xs]
+                    if not row[center]:
+                        continue
+                    a = b = center
+                    while a > 0 and row[a-1]:
+                        a -= 1
+                    while b+1 < len(row) and row[b+1]:
+                        b += 1
+                    if a == 0 or b == len(row)-1 or b-a < w*1.6 or min(center-a, b-center) < w*.22:
+                        continue
+                    if not all(ink[ys[i]-10:ys[i]+11, xs[i]-4:xs[i]+5].sum() >= 17 for i in (a, b)):
+                        continue
+                    fits.append((b-a, (int(xs[a]), int(ys[a])), (int(xs[b]), int(ys[b]))))
+        if not fits:
+            continue
+        length, a, b = max(fits)
+        if any(math.dist(a, other_a) > 5 or math.dist(b, other_b) > 5
+               for size, other_a, other_b in fits if size >= length - 3):
+            continue
+        if any(math.dist(a, old_a) <= 5 and math.dist(b, old_b) <= 5 for old_a, old_b in recovered):
+            continue
+        recovered.append((a, b))
+        dimension['state'] = 'review'
+        dimension['rasterSpan'] = {'a': list(a), 'b': list(b)}
+
+
 def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Find long straight blue and neutral ink strokes without changing topology."""
     blue, green, red = cv2.split(bgr.astype(np.int16))
@@ -5833,6 +5895,7 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
     document_model, annotation_linking_diagnostics = link_annotations(document_model)
     document_model, engineering_validation = validate_engineering_model(document_model)
     _recover_blue_terminal_dimensions(bgr, edges, annotations, document_model)
+    _recover_linked_length_from_leader(bgr, annotations, document_model)
     drawing_template = build_drawing_template(reference_path=template_path)
     clean_layout, clean_layout_diagnostics = build_clean_layout(
         document_model, template=drawing_template, review_only=not processing_complete
