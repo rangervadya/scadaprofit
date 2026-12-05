@@ -3550,8 +3550,9 @@ def _recover_linked_length_from_leader(bgr, annotations, document_model):
     ink = cv2.erode(gray, np.ones((3, 3), dtype=np.uint8)) < 125
     height, width = ink.shape
     labels = {str(item.get('id')): item for item in annotations}
+    dimensions = document_model.get('dimensions', [])
     recovered = []
-    for dimension in document_model.get('dimensions', []):
+    for dimension in dimensions:
         raw = str(dimension.get('rawText', ''))
         label = labels.get(str(dimension.get('sourceAnnotationId')), {})
         if (dimension.get('kind') != 'length' or dimension.get('state') != 'primary'
@@ -3601,6 +3602,38 @@ def _recover_linked_length_from_leader(bgr, annotations, document_model):
             continue
         if any(math.dist(a, old_a) <= 5 and math.dist(b, old_b) <= 5 for old_a, old_b in recovered):
             continue
+        # Duplicate OCR boxes can disagree on the digits while only one box
+        # aligns with the leader. Use a stronger reading only when it is unique.
+        stronger_readings = set()
+        if dimension.get('confidence', 0) < .72:
+            for other in dimensions:
+                other_text = str(other.get('rawText', ''))
+                other_label = labels.get(str(other.get('sourceAnnotationId')), {})
+                if (other is dimension or other.get('kind') != 'length'
+                        or other.get('state') != 'primary'
+                        or other.get('targetId') != dimension['targetId']
+                        or other.get('a') or other.get('b') or other_label.get('noteRow')
+                        or other.get('confidence', 0) < .72
+                        or not re.fullmatch(r'[1-9][0-9]{2,4}', other_text)
+                        or other.get('value') != int(other_text)):
+                    continue
+                other_box = other.get('bbox') or {}
+                values = [other_box.get(key) for key in ('x', 'y', 'w', 'h')]
+                if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in values):
+                    continue
+                ox, oy, ow, oh = values
+                if ow <= 0 or oh <= 0:
+                    continue
+                overlap_w = max(0, min(x+w, ox+ow) - max(x, ox))
+                overlap_h = max(0, min(y+h, oy+oh) - max(y, oy))
+                if (overlap_w * overlap_h >= .15 * min(w*h, ow*oh)
+                        and overlap_h >= .6 * min(h, oh)):
+                    stronger_readings.add(other_text)
+        if len(stronger_readings) > 1:
+            continue
+        if stronger_readings:
+            reading = stronger_readings.pop()
+            dimension.update(rawText=reading, text=reading, value=int(reading))
         recovered.append((a, b))
         dimension['state'] = 'review'
         dimension['rasterSpan'] = {'a': list(a), 'b': list(b)}
