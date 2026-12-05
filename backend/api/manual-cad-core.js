@@ -553,6 +553,66 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     }
     return count > 0;
   };
+  // Continue a trunk only while independently detected horizontal ink runs
+  // overlap, and where at least two existing transverse branches meet it.
+  const neutralRuns = inkRoutes.filter(route => route?.review_only === true &&
+    route.branch_candidate !== true && route.ink_support >= .99 && route.points?.length === 2 &&
+    route.points.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)) &&
+    Math.abs(route.points[0][1] - route.points[1][1]) <= distance2d(...route.points) * .12 &&
+    distance2d(...route.points) >= Math.min(width, height) * .09 &&
+    !isExcludedStroke({ geometry: route.points }));
+  const indexedRuns = neutralRuns.map(route => route.points[0][0] <= route.points[1][0]
+    ? route.points : [...route.points].reverse());
+  for (const [index, [a, b]] of indexedRuns.entries()) {
+    const span = b[0] - a[0];
+    const yAt = x => a[1] + (b[1] - a[1]) * (x - a[0]) / span;
+    const runs = indexedRuns.filter(run => run.every(([x, y]) => Math.abs(y - yAt(x)) <= 5))
+      .sort((left, right) => left[0][0] - right[0][0]);
+    let first = a, last = b;
+    const evidence = new Set();
+    for (let pass = 0; pass < runs.length; pass += 1) {
+      const previous = evidence.size;
+      for (const run of runs) {
+        const [start, end] = run;
+        if (end[0] < first[0] + 18 || start[0] > last[0] - 18) continue;
+        if (start[0] < first[0]) first = start;
+        if (end[0] > last[0]) last = end;
+        evidence.add(run);
+      }
+      if (evidence.size === previous) break;
+    }
+    const length = last[0] - first[0];
+    if (evidence.size < 3 || length < Math.min(width, height) * .3) continue;
+    const horizontal = primaryStrokeSegments.filter(([p, q]) =>
+      Math.abs(p[0] - q[0]) >= 25 && [p, q].every(([x, y]) => Math.abs(y - yAt(x)) <= 5));
+    const anchors = horizontal.flat().filter(([x, y]) => x >= first[0] &&
+      x < first[0] + length * .35 && Math.abs(y - yAt(x)) <= 5)
+      .sort((left, right) => right[0] - left[0]);
+    const start = anchors[0];
+    if (!start || last[0] - start[0] < length * .6) continue;
+    const contacts = [];
+    const transverse = [...primaryStrokeSegments,
+      ...inkRoutes.filter(route => route?.branch_candidate === true && route.ink_support === 1 &&
+        route.points?.length === 2 && route.points.every(p =>
+          Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)) &&
+        !isExcludedStroke({ geometry: route.points }) && isAnchoredInkBranch(route.points))
+        .map(route => route.points)];
+    for (const [p, q] of transverse) {
+      if (Math.abs(p[1] - q[1]) < 30 || Math.abs(p[0] - q[0]) > Math.abs(p[1] - q[1]) * .3) continue;
+      const near = [p, q].find(([x, y]) => x > start[0] + 15 && x < last[0] - 15 &&
+        Math.abs(y - yAt(x)) <= 5);
+      if (near && contacts.every(point => Math.abs(point[0] - near[0]) >= 25)) contacts.push(near);
+    }
+    if (contacts.length < 2 || isExcludedStroke({ geometry: [start, last] }) ||
+        horizontal.some(([p, q]) => Math.max(p[0], q[0]) > start[0] + 25 &&
+          Math.min(p[0], q[0]) < last[0] - 25)) continue;
+    const points = [start, ...contacts.sort((p, q) => p[0] - q[0]), last];
+    const id = `ink_trunk_${index + 1}`;
+    usedPipeIds.add(id);
+    pipes.push({ id, name: '', diameter: '', kind: 'pipe', points, visible: true,
+      source: 'ink-supported-trunk', reviewOnly: false });
+    primaryStrokeSegments.push(...points.slice(1).map((end, i) => [points[i], end]));
+  }
   for (const [index, candidate] of inkRoutes.slice(0, 58).entries()) {
     if (!(candidate?.ink_support >= 0.7) || candidate.points?.length !== 2) continue;
     const points = candidate.points;
@@ -722,8 +782,10 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   // two visible turns. Use the detected run endpoints without snapping pipes.
   const lengthSpan = (dimension, label) => {
     const box = dimension.bbox;
-    if (dimension.state !== 'review' || dimension.targetId || label?.noteRow ||
-        !Array.isArray(dimension.candidateTargetIds) || !box ||
+    const linked = dimension.state === 'primary' && dimension.targetId;
+    const unlinked = dimension.state === 'review' && !dimension.targetId &&
+      Array.isArray(dimension.candidateTargetIds);
+    if ((!linked && !unlinked) || label?.noteRow || !box ||
         ![box.x, box.y, box.w, box.h].every(Number.isFinite) ||
         box.h <= 0 || box.w < box.h * 1.4 || dimension.confidence < 0.72 ||
         !/^[1-9]\d{2,4}$/.test(dimension.rawText || '') ||
@@ -732,7 +794,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const records = edgeRecords.filter(({ edge, points }) =>
       points.length === 2 && primaryPipeIdsByEdge.has(String(edge.id)) &&
       edge.ink_support >= 0.9 && edge.auto_joined_gap !== true && distance2d(...points) >= 24);
-    const candidateIds = new Set(dimension.candidateTargetIds.map(String));
+    const candidateIds = new Set(linked ? [String(dimension.targetId)] : dimension.candidateTargetIds.map(String));
     const spans = [];
     for (const { edge, points } of records) {
       if (!candidateIds.has(String(edge.id))) continue;
@@ -946,7 +1008,7 @@ export function normalizeManualCadProject(input, existing = null) {
     if (points.length < 2) continue;
     result.pipes.push({
       id: safeId(raw.id, 'pipe'),
-      source: ['qwen-ink-validated', 'ink-trace-assist', 'anchored-ink-branch', 'ink-supported-gap'].includes(raw.source) ? raw.source : undefined,
+      source: ['qwen-ink-validated', 'ink-trace-assist', 'anchored-ink-branch', 'ink-supported-gap', 'ink-supported-trunk'].includes(raw.source) ? raw.source : undefined,
       traceMetrics: raw.source === 'ink-trace-assist' && Array.isArray(raw.traceMetrics) ? raw.traceMetrics.slice(0, 32).map(metric => ({
         inkSupport: Math.max(0, Math.min(1, num(metric?.inkSupport, 0))),
         lengthPx: Math.max(0, num(metric?.lengthPx, 0)),
