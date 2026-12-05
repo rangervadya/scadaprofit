@@ -3751,10 +3751,20 @@ def _propose_missing_diagonal_lengths(bgr, edges, document_model, qwen_status):
     if not qwen_status.get('available'):
         return
     dimensions = document_model.get('dimensions', [])
-    used_edges = {str(item.get('targetId')) for item in dimensions
-                  if item.get('kind') == 'length' and (
-                      item.get('state') in ('primary', 'confirmed') or item.get('rasterSpan')
-                      or item.get('candidateSpan'))}
+    used_edges = set()
+    for item in dimensions:
+        if item.get('kind') != 'length' or not item.get('targetId'):
+            continue
+        reading = str(item.get('rawText', ''))
+        credible_primary = (
+            item.get('state') == 'primary'
+            and re.fullmatch(r'[1-9][0-9]{2,4}', reading)
+            and item.get('value') == int(reading)
+        )
+        if (item.get('state') == 'confirmed' or credible_primary
+                or item.get('rasterSpan') or item.get('candidateSpan')
+                or (item.get('a') and item.get('b'))):
+            used_edges.add(str(item['targetId']))
     segments = []
     for edge in edges:
         geometry = edge.get('geometry') or []
