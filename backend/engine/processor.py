@@ -3746,6 +3746,88 @@ def _recover_diagonal_length_closeups(bgr, edges, annotations, document_model, q
                          value=int(reading), rasterSpan={'a': a.tolist(), 'b': b.tolist()})
 
 
+def _propose_missing_diagonal_lengths(bgr, edges, document_model, qwen_status):
+    """Propose a missing caption near a diagonal run ending in a horizontal turn."""
+    if not qwen_status.get('available'):
+        return
+    dimensions = document_model.get('dimensions', [])
+    used_edges = {str(item.get('targetId')) for item in dimensions
+                  if item.get('kind') == 'length' and (
+                      item.get('state') in ('primary', 'confirmed') or item.get('rasterSpan')
+                      or item.get('candidateSpan'))}
+    segments = []
+    for edge in edges:
+        geometry = edge.get('geometry') or []
+        if len(geometry) == 2:
+            a, b = map(lambda point: np.asarray(point, dtype=float), sorted(geometry))
+            segments.append((str(edge.get('id')), a, b))
+
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    ink = cv2.erode(gray, np.ones((5, 5), dtype=np.uint8)) < 145
+    height, width = gray.shape
+    candidates = []
+    for edge_id, a, b in segments:
+        dx, dy = b-a
+        length = math.hypot(dx, dy)
+        if edge_id in used_edges or not (120 <= length <= 320 and .65*dx <= -dy <= 1.15*dx):
+            continue
+        if not any(other_id != edge_id and math.dist(b, start) <= 5
+                   and end[0]-start[0] >= 24 and abs(end[1]-start[1]) <= .2*(end[0]-start[0])
+                   for other_id, start, end in segments):
+            continue
+        xs, ys = np.rint(np.linspace(a, b, 100)).astype(int).T
+        if not ((xs >= 0) & (xs < width) & (ys >= 0) & (ys < height)).all():
+            continue
+        support = float(ink[ys, xs].mean())
+        if support >= .75:
+            candidates.append((support, length, edge_id, a, b))
+
+    attempts = 0
+    for _, length, edge_id, a, b in sorted(candidates, key=lambda item: (-item[0], -item[1], item[2])):
+        if attempts >= 3 or not _analysis_has_qwen_budget(20, 0, 5):
+            break
+        direction = (b-a)/length
+        normal = np.array([-direction[1], direction[0]])
+        origin = a + length*(.05*direction + .13*normal)
+        strip_w, strip_h = round(.46*length), round(.15*length)
+        transform = np.vstack((direction, normal))
+        matrix = 3*np.column_stack((transform, -transform@origin))
+        crop = cv2.warpAffine(bgr, matrix, (3*strip_w, 3*strip_h),
+                              borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))
+        if (cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) < 145).mean() < .008:
+            continue
+        attempts += 1
+        try:
+            result, _, _ = _qwen_call(
+                Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)),
+                'Transcribe the single isolated handwritten integer of three to five digits. '
+                'Ignore decimal numbers. Do not join separate marks or guess digits. '
+                'Return JSON with field "text" containing the exact digits or an empty string.',
+                url=os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat').strip(),
+                model=qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct'),
+                timeout=20, max_edge=640, num_predict=128,
+            )
+        except (OSError, ValueError, RuntimeError):
+            continue
+        reading = str(result.get('text') or '').strip()
+        if not re.fullmatch(r'[1-9][0-9]{2,4}', reading):
+            continue
+        center = origin + .5*(strip_w*direction + strip_h*normal)
+        if any(str(item.get('rawText', '')) == reading and isinstance(item.get('bbox'), dict)
+               and all(isinstance(item['bbox'].get(k), (int, float)) for k in ('x', 'y'))
+               and math.dist(center, [item['bbox']['x'], item['bbox']['y']]) <= .25*length
+               for item in dimensions):
+            continue
+        dimensions.append({
+            'id': f'proposal_length_{edge_id}', 'kind': 'length', 'state': 'review',
+            'targetId': edge_id, 'rawText': reading, 'text': reading, 'value': int(reading),
+            'verified': False, 'include': False, 'source': 'qwen-diagonal-length-proposal',
+            'bbox': {'x': float(center[0]-10), 'y': float(center[1]-8), 'w': 20, 'h': 16},
+            # Review geometry is intentionally separate from rasterSpan, which exports.
+            'candidateSpan': {'a': a.tolist(), 'b': b.tolist()},
+        })
+
+
 def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Find long straight blue and neutral ink strokes without changing topology."""
     blue, green, red = cv2.split(bgr.astype(np.int16))
@@ -6037,6 +6119,7 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
     _recover_blue_terminal_dimensions(bgr, edges, annotations, document_model)
     _recover_linked_length_from_leader(bgr, annotations, document_model)
     _recover_diagonal_length_closeups(bgr, edges, annotations, document_model, ocr_status.get("qwen", {}))
+    _propose_missing_diagonal_lengths(bgr, edges, document_model, ocr_status.get("qwen", {}))
     drawing_template = build_drawing_template(reference_path=template_path)
     clean_layout, clean_layout_diagnostics = build_clean_layout(
         document_model, template=drawing_template, review_only=not processing_complete
