@@ -4272,6 +4272,109 @@ def _propose_missing_diagonal_lengths(bgr, edges, document_model, qwen_status):
         })
 
 
+def _long_trunk_length_boxes(gray, routes):
+    _, _, stats, _ = cv2.connectedComponentsWithStats(
+        (np.asarray(gray) < 155).astype(np.uint8), connectivity=8)
+    width, height = gray.size
+    glyphs = []
+    for x, y, w, h, area in stats[1:]:
+        if (height * .007 <= h <= height * .023 and
+                .35 * h <= w <= 2.2 * h and area >= .09 * w * h):
+            glyphs.append(tuple(map(int, (x, y, w, h))))
+    boxes = set()
+    for route in routes:
+        pts = route.get("points", [])
+        if len(pts) != 2 or route.get("ink_support", 0) < .98:
+            continue
+        (ax, ay), (bx, by) = sorted(pts)
+        span = bx - ax
+        if span < width * .18 or abs(by - ay) > span * .12:
+            continue
+        for seed in glyphs:
+            x, y, w, h = seed
+            if not ax <= x <= bx or not height * .022 <= ay + (x-ax)*(by-ay)/span - (y+h) <= height * .06:
+                continue
+            row = sorted(g for g in glyphs if x <= g[0] < min(bx, x + height*.12)
+                         and abs(g[1]+g[3]/2 - (y+h/2)) <= height*.01)
+            run = [seed]
+            for g in row:
+                prev = run[-1]
+                gap = g[0] - (prev[0]+prev[2])
+                if g[0] <= prev[0] or gap < -2:
+                    continue
+                if gap > height*.012:
+                    break
+                run.append(g)
+            if len(run) != 5:
+                continue
+            left, top = x, min(g[1] for g in run)
+            right, bottom = max(g[0]+g[2] for g in run), max(g[1]+g[3] for g in run)
+            if right-left >= 3*(bottom-top):
+                boxes.add((max(0, left-5), max(0, top-5), min(width, right+5), min(height, bottom+5)))
+    return sorted(boxes, key=lambda b: (b[1], b[0]))
+
+def _recover_long_trunk_lengths(bgr, routes, annotations, document_model, qwen_status):
+    """Recover a long dimension label for review without assigning its endpoints."""
+    if not qwen_status.get('available'):
+        return
+    gray = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
+    boxes = _long_trunk_length_boxes(gray, routes)
+    dimensions = document_model.setdefault('dimensions', [])
+    labels = document_model.setdefault('labels', [])
+    existing = [item.get('bbox') for item in annotations
+                if item.get('bbox') and (item.get('note_row') or
+                    re.fullmatch(r'[1-9][0-9]{4}', str(item.get('text') or '').strip()))]
+    existing.extend(item['bbox'] for item in dimensions if item.get('bbox') and
+                    re.fullmatch(r'[1-9][0-9]{4}', str(item.get('rawText') or '').strip()))
+    existing.extend(block['bbox'] for block in (qwen_status.get('block_diagnostics') or [])
+                    if block.get('bbox') and block.get('strategy') == 'numbered-left-margin-row-crops')
+    prompt = ('Read one handwritten dimension. Return JSON with field "text" containing '
+              'only visible digits, or an empty string if unclear. Do not guess.')
+    url = os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat')
+    model = qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct')
+    attempts = accepted = 0
+    for x0, y0, x1, y1 in boxes:
+        box = {'x': x0, 'y': y0, 'w': x1-x0, 'h': y1-y0}
+        if any(_boxes_overlap(box, other) >= .35 for other in existing):
+            continue
+        if attempts >= 3 or not _analysis_has_qwen_budget(30, 0, 20):
+            break
+        attempts += 1
+        crop = gray.crop((x0, y0, x1, y1))
+        readings = []
+        for view in (crop, ImageOps.autocontrast(crop)):
+            if not _analysis_has_qwen_budget(15, 0, 10):
+                break
+            view = ImageOps.expand(view, border=10, fill=255).convert('RGB')
+            view = view.resize((view.width*4, view.height*4), Image.Resampling.BICUBIC)
+            try:
+                result, _, _ = _qwen_call(view, prompt, url=url, model=model,
+                                         timeout=15, max_edge=640, num_predict=96)
+            except (OSError, ValueError, RuntimeError):
+                break
+            reading = str(result.get('text') or '').strip()
+            if not re.fullmatch(r'[1-9][0-9]{4}', reading):
+                break
+            readings.append(reading)
+        if len(readings) != 2 or readings[0] != readings[1]:
+            continue
+        value = readings[0]
+        source = 'qwen-long-trunk-length'
+        annotation_id = f'A_trunk_length_{x0}_{y0}'
+        dimension_id = f'D_trunk_length_{x0}_{y0}'
+        annotations.append({'id': annotation_id, 'text': value, 'bbox': box, 'source': source,
+                            'verified': True, 'ocr_agreed': True, 'include': False, 'confidence': 70.0})
+        labels.append({'id': annotation_id, 'text': value, 'bbox': box, 'source': source,
+                       'state': 'review', 'role': 'dimension_value', 'targetId': dimension_id,
+                       'ocrAgreed': True, 'confidence': .7})
+        dimensions.append({'id': dimension_id, 'kind': 'length', 'state': 'review', 'bbox': box,
+                           'value': int(value), 'rawText': value, 'text': value, 'targetId': None,
+                           'sourceAnnotationId': annotation_id, 'source': source, 'confidence': .7})
+        existing.append(box)
+        accepted += 1
+    _progress('OCR', f'Long trunk dimensions: candidates={len(boxes)}, attempts={attempts}, confirmed={accepted}')
+
+
 def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Find long straight blue and neutral ink strokes without changing topology."""
     blue, green, red = cv2.split(bgr.astype(np.int16))
@@ -6567,6 +6670,12 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
     _recover_linked_length_from_leader(bgr, annotations, document_model)
     _recover_diagonal_length_closeups(bgr, edges, annotations, document_model, ocr_status.get("qwen", {}))
     _propose_missing_diagonal_lengths(bgr, edges, document_model, ocr_status.get("qwen", {}))
+    qwen_status = ocr_status.get('qwen') or {}
+    ink_route_candidates = _long_blue_ink_routes(bgr, [
+        block['bbox'] for block in qwen_status.get('block_diagnostics', [])
+        if block.get('strategy') == 'numbered-left-margin-row-crops' and block.get('bbox')
+    ])
+    _recover_long_trunk_lengths(bgr, ink_route_candidates, annotations, document_model, qwen_status)
     drawing_template = build_drawing_template(reference_path=template_path)
     clean_layout, clean_layout_diagnostics = build_clean_layout(
         document_model, template=drawing_template, review_only=not processing_complete
@@ -6595,10 +6704,7 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
     callout_diagnostics = {}
     numbered_callouts = _read_numbered_callouts(bgr, ocr_status.get("qwen", {}), edges, callout_diagnostics)
     graph={"schema":"cad-reconstruction-graph/1.2","status":"needs_review","analysisStatus":"complete" if processing_complete else "incomplete","complete":processing_complete,"incompleteReasons":incomplete_reasons,
-           "inkRouteCandidates":_long_blue_ink_routes(bgr, [
-               block['bbox'] for block in ocr_status.get('qwen', {}).get('block_diagnostics', [])
-               if block.get('strategy') == 'numbered-left-margin-row-crops' and block.get('bbox')
-           ]),
+           "inkRouteCandidates":ink_route_candidates,
            "checkpointing":{"enabled":True,"directory":".checkpoints","resumeBehavior":"successful OCR tiles and PIPE tiles with accepted routes are restored; failed tiles and PIPE tiles without accepted routes are retried"},
            "exportPolicy":{"processingComplete":bool(processing_complete),"partialExports":"review-only-watermarked","referenceTrace":"editable-source-contours-not-semantic-pipes","centerlineTrace":"editable-open-source-ink-polylines-not-semantic-pipes","cadDraft":"structured-review-draft-until-engineering-validation","engineeringApprovalRequired":True},
            "image":{"width":w,"height":h},
