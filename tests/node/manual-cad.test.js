@@ -577,3 +577,30 @@ test('binds a recovered vertical diameter to the unique parallel CAD pipe', () =
   assert.equal(ambiguous.labels.find(l => l.id === 'A93')?.reviewOnly, true);
   assert.doesNotMatch(renderManualCadDxf(ambiguous).toString(), /DN 50/);
 });
+
+test('restores a raster-confirmed vertical gap as one pipe before binding its diameter', () => {
+  const box = { x: 440, y: 774, w: 23, h: 53 };
+  const makeEdge = (id, geometry) => ({ id, geometry, cad_include: true, source: 'manual', detector: 'MANUAL' });
+  const a = [482.51, 775.07], b = [484.54, 816.93];
+  const graph = {
+    image: { width: 1682, height: 1190 },
+    edges: [
+      makeEdge('E14', [[481.39, 752.03], a]),
+      makeEdge('E15', [b, [486.89, 883.43]]),
+      makeEdge('E11', [[387.28, 902.99], [380.54, 767.07]])
+    ],
+    documentModel: {
+      labels: [{ id: 'label', text: 'Ø25', bbox: box, state: 'primary',
+        ocrAgreed: true, source: 'qwen-vertical-diameter' }],
+      dimensions: [{ id: 'D25', kind: 'diameter', value: 25, rawText: 'Ø25',
+        bbox: box, sourceAnnotationId: 'label', state: 'review', candidateTargetIds: [] }]
+    },
+    inkSupportedRouteGaps: [{ edgeIds: ['E14', 'E15'], points: [a, b] }]
+  };
+  assert.equal(createManualCadProjectFromGraph(graph).pipes.some(p => p.diameter), false);
+  graph.inkSupportedRouteGaps[0].kind = 'vertical-raw-continuation';
+  const cad = createManualCadProjectFromGraph(graph);
+  assert.deepEqual(cad.pipes.filter(p => p.diameter).map(p => [p.id, p.diameter]), [['E14', '25']]);
+  assert.equal(cad.pipes.some(p => p.id === 'E15'), false);
+  assert.match(renderManualCadDxf(cad).toString(), /DN 25/);
+});

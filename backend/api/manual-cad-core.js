@@ -475,13 +475,32 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     if (gap?.edgeIds?.length !== 2 || gap?.points?.length !== 2) continue;
     const [first, second] = gap.edgeIds.map(id => pipesByGapId.get(primaryPipeIdsByEdge.get(String(id))));
     const [a, b] = gap.points.map(value => point(value, width, height));
+    const verticalRaw = gap.kind === 'vertical-raw-continuation';
     if (!a || !b || !first || !second || first === second ||
         first.kind !== second.kind || first.diameter !== second.diameter ||
-        distance2d(a, b) < 4 || distance2d(a, b) > 18 ||
+        distance2d(a, b) < 4 || distance2d(a, b) > (verticalRaw ? 48 : 18) ||
         isExcludedStroke({ geometry: [a, b] })) continue;
     const isEnd = (pipe, endpoint) => [pipe.points[0], pipe.points.at(-1)]
       .some(candidate => distance2d(candidate, endpoint) <= .75);
     if (!isEnd(first, a) || !isEnd(second, b)) continue;
+    if (verticalRaw) {
+      // Retain a single pipe only when the two visible pieces form one straight run.
+      if (first.points.length !== 2 || second.points.length !== 2 ||
+          Math.abs(a[0] - b[0]) > Math.abs(a[1] - b[1]) * .15) continue;
+      const farA = first.points.find(p => distance2d(p, a) > .75);
+      const farB = second.points.find(p => distance2d(p, b) > .75);
+      if (!farA || !farB || (a[1] - farA[1]) * (b[1] - a[1]) <= 0 ||
+          (farB[1] - b[1]) * (b[1] - a[1]) <= 0) continue;
+      const xAt = y => farA[0] + (farB[0] - farA[0]) * (y - farA[1]) / (farB[1] - farA[1]);
+      if ([a, b].some(([x, y]) => Math.abs(x - xAt(y)) > 2)) continue;
+      first.points = [farA, farB];
+      for (const [edgeId, pipeId] of primaryPipeIdsByEdge) {
+        if (pipeId === second.id) primaryPipeIdsByEdge.set(edgeId, first.id);
+      }
+      pipesByGapId.delete(second.id);
+      pipes.splice(pipes.indexOf(second), 1);
+      continue;
+    }
     const id = safeId(`ink_gap_${gap.edgeIds.join('_')}`, 'ink_gap');
     if (usedPipeIds.has(id)) continue;
     usedPipeIds.add(id);

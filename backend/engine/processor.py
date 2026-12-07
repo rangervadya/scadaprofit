@@ -3590,15 +3590,17 @@ def _ink_supported_route_gaps(bgr, edges):
         for node, start, inside in ((edge.get('from'), points[0], points[1]),
                                     (edge.get('to'), points[-1], points[-2])):
             if node is not None and math.dist(start, inside) >= 20:
-                incident.setdefault(node, []).append((edge['id'], start, inside))
+                incident.setdefault(node, []).append((edge['id'], start, inside, bool(edge.get('auto_joined_gap') and not edge.get('text_crossing'))))
     gaps = []
     for ends in incident.values():
         candidates = []
         for pair in ((a, b) for i, a in enumerate(ends) for b in ends[i+1:]):
-            (first, a, inner_a), (second, b, inner_b) = pair
+            (first, a, inner_a, raw_first), (second, b, inner_b, raw_second) = pair
             span = np.subtract(b, a)
             length = math.hypot(*span)
-            if first == second or not 4 <= length <= 18:
+            long_vertical = (18 < length <= 48 and raw_first and raw_second
+                             and abs(span[0]) <= abs(span[1]) * .15)
+            if first == second or (not 4 <= length <= 18 and not long_vertical):
                 continue
             direction = span / length
             if (np.dot(np.subtract(a, inner_a), direction) < .96 * math.dist(a, inner_a)
@@ -3610,7 +3612,16 @@ def _ink_supported_route_gaps(bgr, edges):
             support = [ink[y-2:y+3, x-2:x+3].any() for x, y in samples]
             if np.mean(support) < .88 or any(not any(support[i:i+2]) for i in range(len(support)-1)):
                 continue
-            candidates.append({'edgeIds': [first, second], 'points': [a, b]})
+            if long_vertical and (
+                np.mean(support) < .98 or
+                abs(a[0] - inner_a[0]) > abs(a[1] - inner_a[1]) * .15 or
+                abs(b[0] - inner_b[0]) > abs(b[1] - inner_b[1]) * .15
+            ):
+                continue
+            candidate = {'edgeIds': [first, second], 'points': [a, b]}
+            if long_vertical:
+                candidate['kind'] = 'vertical-raw-continuation'
+            candidates.append(candidate)
         if len(candidates) == 1:
             gaps.extend(candidates)
     return gaps
