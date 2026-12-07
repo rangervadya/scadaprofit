@@ -1012,11 +1012,55 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     return spans.length === 1 ? spans[0] : null;
   };
 
+  const longTrunkSpan = (dimension, label) => {
+    const box = dimension.bbox;
+    if (dimension.source !== 'qwen-long-trunk-length' || dimension.state !== 'review' ||
+        label?.ocrAgreed !== true || label.noteRow || !/^[1-9]\d{4}$/.test(dimension.rawText || '') ||
+        Number(dimension.rawText) !== dimension.value || !box ||
+        ![box.x, box.y, box.w, box.h].every(Number.isFinite) || box.w <= 0 || box.h <= 0) return null;
+
+    const segments = pipes.filter(pipe => pipe.visible !== false && !pipe.reviewOnly && pipe.kind === 'pipe')
+      .flatMap(pipe => pipe.points.slice(1).map((end, i) => {
+        const start = pipe.points[i];
+        return start[0] <= end[0] ? [start, end] : [end, start];
+      }))
+      .filter(([a, b]) => b[0] - a[0] >= 20 && Math.abs(b[1] - a[1]) <= (b[0] - a[0]) * .16);
+    const centerX = box.x + box.w / 2;
+    const matches = [];
+    for (const pipe of pipes) {
+      if (pipe.visible === false || pipe.reviewOnly || pipe.source !== 'ink-supported-trunk' ||
+          !pipe.id.startsWith('ink_trunk_gap_') || pipe.points.length !== 2) continue;
+      const [start, end] = pipe.points;
+      const dx = end[0] - start[0];
+      if (dx <= 0 || box.x < start[0] || box.x + box.w > end[0]) continue;
+      const yAt = x => start[1] + (x - start[0]) * (end[1] - start[1]) / dx;
+      const offset = yAt(centerX) - (box.y + box.h);
+      if (offset < box.h * .5 || offset > box.h * 2.5) continue;
+      const collinear = segments.filter(segment => segment.every(([x, y]) => Math.abs(y - yAt(x)) <= 8));
+      let a = start, b = end;
+      for (let pass = 0; pass < collinear.length; pass++) {
+        const prevA = a, prevB = b;
+        for (const [left, right] of collinear) {
+          if (left[0] < a[0] && right[0] >= a[0] - 4 &&
+              distance2d(right, a) <= 5) a = left;
+          if (right[0] > b[0] && left[0] <= b[0] + 4 &&
+              Math.abs(left[1] - b[1]) <= 5 && b[0] - left[0] <= 20) b = right;
+        }
+        if (a === prevA && b === prevB) break;
+      }
+      // An inferred bridge alone does not establish a dimension on the whole trunk.
+      if (start[0] - a[0] >= box.w * .75 && b[0] - end[0] >= box.w * .75) {
+        matches.push({ a, b, side: 1 });
+      }
+    }
+    return matches.length === 1 ? matches[0] : null;
+  };
+
   const dimensions = [];
   for (const dimension of (Array.isArray(documentModel.dimensions) ? documentModel.dimensions : [])) {
     if (!dimension) continue;
     const label = sourceLabelById.get(String(dimension.sourceAnnotationId));
-    let inferred = dimension.kind === 'length' ? lengthSpan(dimension, label) : null;
+    let inferred = dimension.kind === 'length' ? longTrunkSpan(dimension, label) ?? lengthSpan(dimension, label) : null;
     if (!inferred && dimension.kind === 'length' && dimension.state === 'review' && !label?.noteRow) {
       const rasterA = point(dimension.rasterSpan?.a, width, height);
       const rasterB = point(dimension.rasterSpan?.b, width, height);
