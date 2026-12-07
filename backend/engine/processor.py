@@ -2770,6 +2770,80 @@ def _retry_diameter_closeups(gray, pytesseract, items, qwen_status):
     return confirmed
 
 
+def _retry_vertical_diameter_labels(gray, items, qwen_status):
+    """Retry narrow OCR boxes after rotating the annotation to horizontal."""
+    if not qwen_status.get('available'):
+        return 0
+    diameter = re.compile(r'(?:[Øø⌀∅]|DN|ДУ)\s*([1-9][0-9]{0,3})', re.IGNORECASE)
+    image = Image.fromarray(gray)
+    candidates = []
+    for item in items:
+        if item.get('note_row') or item.get('verified'):
+            continue
+        box = item.get('bbox') or {}
+        coords = [box.get(key) for key in ('x', 'y', 'w', 'h')]
+        if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in coords):
+            continue
+        x, y, w, h = coords
+        if not (7 <= w <= 40 and 1.4*w <= h <= 90):
+            continue
+        token = str(item.get('text') or '').strip()
+        marked = bool(re.match(r'^(?:[Øø⌀∅@]|DN|ДУ)', token, re.IGNORECASE))
+        if not marked and not re.fullmatch(r'\?|[0-9]{2,4}', token):
+            continue
+        candidates.append((not marked, -float(item.get('confidence') or 0), item, (x, y, w, h)))
+
+    url = os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat').strip()
+    model = qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct')
+    timeout = 15
+    calls = confirmed = 0
+
+    def read(crop, prompt):
+        nonlocal calls
+        if calls >= 6 or not _analysis_has_qwen_budget(timeout, 0, 20):
+            return ''
+        calls += 1
+        try:
+            result, _, _ = _qwen_call(crop.convert('RGB'), prompt, url=url, model=model,
+                                      timeout=timeout, max_edge=640, num_predict=96)
+            return str(result.get('text') or '').strip()
+        except (OSError, ValueError, RuntimeError):
+            return ''
+
+    for _, _, item, (x, y, w, h) in sorted(candidates, key=lambda row: row[:2])[:6]:
+        if calls >= 6 or not _analysis_has_qwen_budget(timeout, 0, 20):
+            break
+        crop = image.crop((max(0, math.floor(x-3)), max(0, math.floor(y-3)),
+                           min(image.width, math.ceil(x+w+3)), min(image.height, math.ceil(y+h+3))))
+        if crop.width < 2 or crop.height < 2:
+            continue
+        for angle in (270, 90):
+            rotated = crop.rotate(angle, expand=True)
+            rotated = rotated.resize((rotated.width*4, rotated.height*4), Image.Resampling.BICUBIC)
+            rotated = ImageOps.expand(rotated, border=16, fill=255)
+            result = diameter.fullmatch(read(
+                rotated,
+                'Read only one handwritten diameter token that contains a visible diameter sign and digits. '
+                'Return JSON with field "text". If the sign or any digit is unclear, use an empty string.',
+            ))
+            if not result:
+                continue
+            digits = read(
+                ImageOps.autocontrast(rotated),
+                'Read the digits immediately after the visible diameter sign. '
+                'Return JSON with field "text" containing only those digits, or an empty string if unclear.',
+            )
+            if digits != result[1]:
+                continue
+            item.update(text=f'Ø{digits}', verified=True, include=True, ocr_agreed=True,
+                        source='qwen-vertical-diameter')
+            confirmed += 1
+            break
+    if candidates:
+        _progress('OCR', f'Vertical diameters: candidates={len(candidates)}, calls={calls}, confirmed={confirmed}')
+    return confirmed
+
+
 def _retry_length_rows_below_diameters(gray, items, qwen_status):
     """Recover a separate numeric line below a verified diameter for review."""
     diameters = [item for item in items if item.get('source') == 'qwen-diameter-closeup']
@@ -2917,6 +2991,7 @@ def ocr_annotations(image_path: str, gray: np.ndarray, checkpoint_dir: str | Pat
 
     _progress('OCR', f'Tesseract OCR completed: annotations={len(tesseract_items)}')
     items = qwen_items + tesseract_items
+    _retry_vertical_diameter_labels(gray, items, qwen_status)
     for index, item in enumerate(items, 1):
         item['id'] = f'A{index}'
         recognized = str(item.get('text', ''))
