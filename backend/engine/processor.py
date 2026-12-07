@@ -3046,7 +3046,12 @@ def _retry_slanted_diameter_labels(gray, items, qwen_status):
         return
     image = Image.fromarray(gray)
     diameter = re.compile(r'[Øø⌀∅ΦφФф]\s*([1-9][0-9]{0,2})')
-    candidates = _slanted_diameter_ink_boxes(gray)
+    # Prioritize the most clearly slanted labels within the limited OCR budget.
+    candidates = sorted(
+        _slanted_diameter_ink_boxes(gray),
+        key=lambda candidate: abs(candidate[1]),
+        reverse=True,
+    )
     occupied = [item.get('bbox') or {} for item in items if item.get('verified')
                 and diameter.fullmatch(str(item.get('text') or '').strip())]
     note_boxes = [item.get('bbox') or {} for item in items if item.get('note_row')]
