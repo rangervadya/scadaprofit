@@ -2770,6 +2770,49 @@ def _retry_diameter_closeups(gray, pytesseract, items, qwen_status):
     return confirmed
 
 
+def _vertical_diameter_ink_boxes(gray):
+    """Propose upright glyphs near a long, nearly vertical ink stroke."""
+    height, width = gray.shape
+    support_ink = gray < 175
+    slopes = np.array([-.16, -.08, 0, .08, .16])
+    offsets = np.arange(-2, 3)
+    found = []
+    for threshold in (160, 185):
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(
+            (gray < threshold).astype(np.uint8), connectivity=8,
+        )
+        for label_id, (x, y, w, h, area) in enumerate(stats[1:], 1):
+            if not (7 <= w <= 20 and .6*w <= h <= 1.55*w and .25*w*h <= area <= .75*w*h):
+                continue
+            glyph = (labels[y:y+h, x:x+w] == label_id).astype(np.uint8)
+            outside = np.pad(1-glyph, 1, constant_values=1)
+            cv2.floodFill(outside, None, (0, 0), 0, flags=4)
+            if not .06*w*h <= np.count_nonzero(outside) <= .42*w*h:
+                continue
+            ys = np.arange(max(0, y-32), min(height, y+32))
+            if len(ys) < 48:
+                continue
+            nearby_x = np.arange(max(8, x-54), min(width-8, x+57))
+            nearby_x = nearby_x[np.abs(nearby_x - (x+w/2)) >= 18]
+            if not len(nearby_x):
+                continue
+            xs = np.rint(nearby_x[:, None, None] + slopes[None, :, None]*(ys-y)).astype(int)
+            support = support_ink[ys[None, None, :, None], xs[..., None] + offsets].any(axis=-1)
+            score = float(support.mean(axis=-1).max())
+            if score >= .8:
+                found.append((score, int(x), int(y), int(w), int(h)))
+
+    kept = []
+    for _, x, y, w, h in sorted(found, reverse=True):
+        if any(math.dist((x+w/2, y+h/2), center) < 8 for center, _ in kept):
+            continue
+        box = {'x': max(0, x-7), 'y': max(0, y-3*h),
+               'w': min(width, x+w+7)-max(0, x-7),
+               'h': min(height, y+h+5)-max(0, y-3*h)}
+        kept.append(((x+w/2, y+h/2), box))
+    return [box for _, box in kept]
+
+
 def _retry_vertical_diameter_labels(gray, items, qwen_status):
     """Retry narrow OCR boxes after rotating the annotation to horizontal."""
     if not qwen_status.get('available'):
@@ -2793,6 +2836,15 @@ def _retry_vertical_diameter_labels(gray, items, qwen_status):
             continue
         candidates.append((not marked, -float(item.get('confidence') or 0), item, (x, y, w, h)))
 
+    ink_boxes = _vertical_diameter_ink_boxes(gray)
+    occupied = [item.get('bbox') or {} for item in items
+                if item.get('note_row') or (item.get('verified') and diameter.fullmatch(str(item.get('text') or '')))]
+    for box in ink_boxes:
+        if any(_boxes_overlap(box, other) >= .25 for other in occupied):
+            continue
+        item = {'bbox': box, 'confidence': 70.0}
+        candidates.append((.5, 0, item, tuple(box[k] for k in ('x', 'y', 'w', 'h'))))
+
     url = os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat').strip()
     model = qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct')
     timeout = 15
@@ -2800,7 +2852,7 @@ def _retry_vertical_diameter_labels(gray, items, qwen_status):
 
     def read(crop, prompt):
         nonlocal calls
-        if calls >= 6 or not _analysis_has_qwen_budget(timeout, 0, 20):
+        if calls >= 12 or not _analysis_has_qwen_budget(timeout, 0, 20):
             return ''
         calls += 1
         try:
@@ -2810,14 +2862,14 @@ def _retry_vertical_diameter_labels(gray, items, qwen_status):
         except (OSError, ValueError, RuntimeError):
             return ''
 
-    for _, _, item, (x, y, w, h) in sorted(candidates, key=lambda row: row[:2])[:6]:
-        if calls >= 6 or not _analysis_has_qwen_budget(timeout, 0, 20):
+    for priority, _, item, (x, y, w, h) in sorted(candidates, key=lambda row: row[:2])[:8]:
+        if calls >= 12 or not _analysis_has_qwen_budget(timeout, 0, 20):
             break
         crop = image.crop((max(0, math.floor(x-3)), max(0, math.floor(y-3)),
                            min(image.width, math.ceil(x+w+3)), min(image.height, math.ceil(y+h+3))))
         if crop.width < 2 or crop.height < 2:
             continue
-        for angle in (270, 90):
+        for angle in ((270,) if priority == .5 else (270, 90)):
             rotated = crop.rotate(angle, expand=True)
             rotated = rotated.resize((rotated.width*4, rotated.height*4), Image.Resampling.BICUBIC)
             rotated = ImageOps.expand(rotated, border=16, fill=255)
@@ -2835,12 +2887,16 @@ def _retry_vertical_diameter_labels(gray, items, qwen_status):
             )
             if digits != result[1]:
                 continue
+            if any(_boxes_overlap(item['bbox'], other) >= .25 for other in occupied):
+                break
             item.update(text=f'Ø{digits}', verified=True, include=True, ocr_agreed=True,
                         source='qwen-vertical-diameter')
+            if priority == .5:
+                items.append(item)
+            occupied.append(item['bbox'])
             confirmed += 1
             break
-    if candidates:
-        _progress('OCR', f'Vertical diameters: candidates={len(candidates)}, calls={calls}, confirmed={confirmed}')
+    _progress('OCR', f'Vertical diameters: ink_boxes={len(ink_boxes)}, candidates={len(candidates)}, calls={calls}, confirmed={confirmed}')
     return confirmed
 
 
