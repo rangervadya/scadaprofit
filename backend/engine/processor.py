@@ -4272,6 +4272,44 @@ def _propose_missing_diagonal_lengths(bgr, edges, document_model, qwen_status):
         })
 
 
+def _long_trunk_ocr_guides(routes, width):
+    """Use overlapping ink runs as OCR guides without altering CAD geometry."""
+    strokes = []
+    min_span = width * .18
+    for route in routes:
+        pts = route.get('points', [])
+        if len(pts) != 2 or (route.get('ink_support') or 0) < .98:
+            continue
+        a, b = sorted(pts)
+        span = b[0] - a[0]
+        if span >= width * .04 and abs(b[1] - a[1]) <= span * .12:
+            strokes.append((tuple(a), tuple(b)))
+    direct = [stroke for stroke in strokes if stroke[1][0] - stroke[0][0] >= min_span]
+    chained = []
+    for a, b in strokes:
+        slope = (b[1] - a[1]) / (b[0] - a[0])
+        aligned = sorted((p, q) for p, q in strokes if all(
+            abs(y - (a[1] + (x-a[0])*slope)) <= width * .004
+            for x, y in (p, q)
+        ))
+        left, right = a, b
+        for _ in aligned:
+            previous = (left, right)
+            for p, q in aligned:
+                if min(right[0], q[0]) - max(left[0], p[0]) < width * .007:
+                    continue
+                if p[0] < left[0]:
+                    left = p
+                if q[0] > right[0]:
+                    right = q
+            if (left, right) == previous:
+                break
+        if (right[0] - left[0] >= min_span and (left, right) != (a, b)
+                and (left, right) not in direct and (left, right) not in chained):
+            chained.append((left, right))
+    return direct, chained
+
+
 def _long_trunk_length_boxes(gray, routes):
     _, _, stats, _ = cv2.connectedComponentsWithStats(
         (np.asarray(gray) < 155).astype(np.uint8), connectivity=8)
@@ -4281,15 +4319,13 @@ def _long_trunk_length_boxes(gray, routes):
         if (height * .007 <= h <= height * .023 and
                 .35 * h <= w <= 2.2 * h and area >= .09 * w * h):
             glyphs.append(tuple(map(int, (x, y, w, h))))
-    boxes = set()
-    for route in routes:
-        pts = route.get("points", [])
-        if len(pts) != 2 or route.get("ink_support", 0) < .98:
-            continue
-        (ax, ay), (bx, by) = sorted(pts)
+    direct, chained = _long_trunk_ocr_guides(routes, width)
+    boxes = {}
+    for priority, ((ax, ay), (bx, by)) in [
+        *((0, guide) for guide in direct),
+        *((1, guide) for guide in chained),
+    ]:
         span = bx - ax
-        if span < width * .18 or abs(by - ay) > span * .12:
-            continue
         for seed in glyphs:
             x, y, w, h = seed
             if not ax <= x <= bx or not height * .022 <= ay + (x-ax)*(by-ay)/span - (y+h) <= height * .06:
@@ -4310,8 +4346,9 @@ def _long_trunk_length_boxes(gray, routes):
             left, top = x, min(g[1] for g in run)
             right, bottom = max(g[0]+g[2] for g in run), max(g[1]+g[3] for g in run)
             if right-left >= 3*(bottom-top):
-                boxes.add((max(0, left-5), max(0, top-5), min(width, right+5), min(height, bottom+5)))
-    return sorted(boxes, key=lambda b: (b[1], b[0]))
+                box = (max(0, left-5), max(0, top-5), min(width, right+5), min(height, bottom+5))
+                boxes.setdefault(box, priority)
+    return sorted(boxes, key=lambda b: (boxes[b], b[1], b[0]))
 
 def _recover_long_trunk_lengths(bgr, routes, annotations, document_model, qwen_status):
     """Recover a long dimension label for review without assigning its endpoints."""
