@@ -678,6 +678,67 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
         : 'Длинный штрих найден на подложке. Сверьте его начало и конец по эскизу.' });
   }
 
+  // Fill a long gap only between existing ends of the same visible run.
+  const trunkSegments = [...primaryStrokeSegments];
+  const trunkInk = inkRoutes.filter(route => route?.ink_support >= .98 &&
+    route.points?.length === 2 && route.points.every(p =>
+      Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)) &&
+    !isExcludedStroke({ geometry: route.points }));
+  const trunkEnds = { left: [], right: [] };
+  for (const pipe of pipes) {
+    if (pipe.visible === false || pipe.reviewOnly || pipe.kind !== 'pipe') continue;
+    for (const [end, inner] of [[pipe.points[0], pipe.points[1]], [pipe.points.at(-1), pipe.points.at(-2)]]) {
+      const dx = end[0] - inner[0];
+      if (Math.abs(dx) < 25 || Math.abs(end[1] - inner[1]) > Math.abs(dx) * .16) continue;
+      trunkEnds[dx > 0 ? 'left' : 'right'].push({ end, inner, pipe });
+    }
+  }
+  for (const left of trunkEnds.left) {
+    const [x0, y0] = left.end;
+    const matches = [];
+    for (const right of trunkEnds.right) {
+      const [x1, y1] = right.end;
+      const span = x1 - x0;
+      if (left.pipe === right.pipe || span < height * .18 || span > height * .5 ||
+          Math.abs(y1 - y0) > span * .12 ||
+          isExcludedStroke({ geometry: [left.end, right.end] })) continue;
+      const near = ([x, y]) => Math.abs(y - (y0 + (x - x0) * (y1 - y0) / span)) <= 8;
+      if (!near(left.inner) || !near(right.inner)) continue;
+      const overlap = ([a, b]) =>
+        Math.min(x1, Math.max(a[0], b[0])) - Math.max(x0, Math.min(a[0], b[0]));
+      if (primaryStrokeSegments.some(segment => segment.every(near) && overlap(segment) > 12)) continue;
+      const contacts = [];
+      for (const [a, b] of trunkSegments) {
+        const rise = Math.abs(b[1] - a[1]);
+        if (rise < 30 || Math.abs(b[0] - a[0]) > rise * .3) continue;
+        const contact = [a, b].find(p => near(p) && p[0] > x0 + 8 && p[0] < x1 - 8);
+        if (contact && contacts.every(x => Math.abs(x - contact[0]) > 25)) contacts.push(contact[0]);
+      }
+      if (contacts.length < 2) continue;
+      const intervals = trunkInk.map(route => route.points).filter(points =>
+        points.every(near) && overlap(points) >= 20
+      ).map(([a, b]) => [Math.min(a[0], b[0]), Math.max(a[0], b[0])])
+        .sort((a, b) => a[0] - b[0]);
+      if (intervals.length < 2) continue;
+      let covered = x0;
+      for (const [start, end] of intervals) {
+        if (start > covered + 5) break;
+        covered = Math.max(covered, end);
+      }
+      if (covered >= x1 - 5) matches.push(right);
+    }
+    matches.sort((a, b) => a.end[0] - b.end[0]);
+    const right = matches[0];
+    if (!right) continue;
+    const points = [left.end, right.end];
+    const id = safeId(`ink_trunk_gap_${left.pipe.id}_${right.pipe.id}`, 'ink_trunk_gap');
+    if (usedPipeIds.has(id)) continue;
+    usedPipeIds.add(id);
+    pipes.push({ id, points, kind: 'pipe', name: '', diameter: '', visible: true,
+      source: 'ink-supported-trunk', reviewOnly: false });
+    primaryStrokeSegments.push(points);
+  }
+
   const pipesById = new Map(pipes.map(pipe => [pipe.id, pipe]));
   const junctions = [];
   for (const [nodeId, connectedPipeIds] of pipeIdsByNode.entries()) {
