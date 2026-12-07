@@ -1259,7 +1259,11 @@ function sheetDimension(dim, map) {
   // Keep inferred lengths on the side where the caption was found.
   const side = dim.side === -1 ? -1 : 1;
   const start = offset(a, 3 * side), end = offset(b, 3 * side);
-  const position = offset([(a[0]+b[0])/2, (a[1]+b[1])/2], 3 * side + 1.2);
+  const textHeight = 2.1;
+  const textGap = 1.2;
+  // The text rises from its baseline toward the positive normal on either side.
+  const textOffset = side === 1 ? textGap : -(textHeight + textGap);
+  const position = offset([(a[0]+b[0])/2, (a[1]+b[1])/2], 3 * side + textOffset);
   const lines = [[start,end], [offset(a,.5 * side),offset(a,4 * side)], [offset(b,.5 * side),offset(b,4 * side)],
     ...[start,end].map(([x,y]) => [[x-.65,y-.65],[x+.65,y+.65]])];
   return { lines, position, angle: Math.atan2(dy,dx) * 180 / Math.PI };
