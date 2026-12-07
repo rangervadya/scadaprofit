@@ -1030,29 +1030,44 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const matches = [];
     for (const pipe of pipes) {
       if (pipe.visible === false || pipe.reviewOnly || pipe.source !== 'ink-supported-trunk' ||
-          !pipe.id.startsWith('ink_trunk_gap_') || pipe.points.length !== 2) continue;
-      const [start, end] = pipe.points;
+          pipe.points.length < 2) continue;
+      const isBridge = pipe.id.startsWith('ink_trunk_gap_');
+      const start = pipe.points[0], end = pipe.points.at(-1);
       const dx = end[0] - start[0];
       if (dx <= 0 || box.x < start[0] || box.x + box.w > end[0]) continue;
       const yAt = x => start[1] + (x - start[0]) * (end[1] - start[1]) / dx;
       const offset = yAt(centerX) - (box.y + box.h);
       if (offset < box.h * .5 || offset > box.h * 2.5) continue;
-      const collinear = segments.filter(segment => segment.every(([x, y]) => Math.abs(y - yAt(x)) <= 8));
+      const near = ([x, y]) => Math.abs(y - yAt(x)) <= (isBridge ? 8 : 10);
+      if (!pipe.points.every((p, i) => near(p) && (!i || p[0] > pipe.points[i - 1][0]))) continue;
+      const collinear = segments.filter(segment => segment.every(near));
+      const guides = inkRoutes.filter(route => route?.ink_support >= .98 &&
+        route.points?.length === 2 && route.points.every(p =>
+          Array.isArray(p) && p.length === 2 && p.every(Number.isFinite) && near(p)) &&
+        !isExcludedStroke({ geometry: route.points }))
+        .map(route => [...route.points].sort((a, b) => a[0] - b[0]));
+      const supportedGap = (left, right) => {
+        const gap = right[0] - left[0];
+        return gap > 0 && gap <= 32 && guides.some(([p, q]) => p[0] <= left[0] - 4 && q[0] >= right[0] + 4);
+      };
       let a = start, b = end;
       for (let pass = 0; pass < collinear.length; pass++) {
         const prevA = a, prevB = b;
         for (const [left, right] of collinear) {
-          if (left[0] < a[0] && right[0] >= a[0] - 4 &&
-              distance2d(right, a) <= 5) a = left;
+          if (left[0] < a[0] && (distance2d(right, a) <= 5 ||
+              (!isBridge && supportedGap(right, a)))) a = left;
           if (right[0] > b[0] && left[0] <= b[0] + 4 &&
               Math.abs(left[1] - b[1]) <= 5 && b[0] - left[0] <= 20) b = right;
         }
         if (a === prevA && b === prevB) break;
       }
-      // An inferred bridge alone does not establish a dimension on the whole trunk.
-      if (start[0] - a[0] >= box.w * .75 && b[0] - end[0] >= box.w * .75) {
-        matches.push({ a, b, side: 1 });
-      }
+      // A bridge needs existing continuations on both sides. A full detected
+      // run can end at its own right tip if that tip is supported by source ink.
+      const leftExtended = start[0] - a[0] >= box.w * .75;
+      const rightExtended = b[0] - end[0] >= box.w * .75;
+      const terminalInk = !isBridge && guides.some(([p, q]) =>
+        p[0] <= b[0] - box.w * .75 && distance2d(q, b) <= 5);
+      if (leftExtended && (rightExtended || terminalInk)) matches.push({ a, b, side: 1 });
     }
     return matches.length === 1 ? matches[0] : null;
   };
