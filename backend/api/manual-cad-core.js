@@ -113,8 +113,15 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   const listBoxes = Array.isArray(diagnostics) ? diagnostics
     .filter(block => block?.strategy === 'numbered-left-margin-row-crops' && block.bbox)
     .map(block => block.bbox) : [];
+  const denseNoteBoxes = Array.isArray(diagnostics) ? diagnostics.filter(block => {
+    const box = block?.bbox;
+    return block?.strategy === 'whole-block-fallback' && block.row_peaks >= 4 &&
+      block.accepted_lines >= 3 && box && [box.x, box.y, box.w, box.h].every(Number.isFinite) &&
+      box.w > 0 && box.h > 0 && box.w <= width * .35 && box.h <= height * .35;
+  }).map(block => block.bbox) : [];
   const noteBoxes = [
     ...listBoxes,
+    ...denseNoteBoxes,
     ...[
       ...(Array.isArray(graph?.annotations) ? graph.annotations : []),
       ...(Array.isArray(graph?.documentModel?.labels) ? graph.documentModel.labels : []),
@@ -178,8 +185,15 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const xs = points.map(point => point[0]), ys = points.map(point => point[1]);
     const margin = Math.max(4, Math.min(10, Math.min(width, height) * 0.009));
     const xSpan = Math.max(...xs) - Math.min(...xs), ySpan = Math.max(...ys) - Math.min(...ys);
-    return (xSpan >= 28 && (Math.max(...ys) <= margin || Math.min(...ys) >= height - margin))
-      || (ySpan >= 28 && (Math.max(...xs) <= margin || Math.min(...xs) >= width - margin));
+    const insetVerticalFrame = xSpan <= margin &&
+      Math.min(...ys) <= height * .025 && Math.max(...ys) >= height * .975 &&
+      (Math.max(...xs) <= width * .05 || Math.min(...xs) >= width * .95);
+    const insetHorizontalFrame = ySpan <= margin &&
+      Math.min(...xs) <= width * .025 && Math.max(...xs) >= width * .975 &&
+      (Math.max(...ys) <= height * .05 || Math.min(...ys) >= height * .95);
+    return insetVerticalFrame || insetHorizontalFrame ||
+      (xSpan >= 28 && (Math.max(...ys) <= margin || Math.min(...ys) >= height - margin)) ||
+      (ySpan >= 28 && (Math.max(...xs) <= margin || Math.min(...xs) >= width - margin));
   };
   const isExcludedStroke = edge =>
     edge.cad_reason === 'note-region-review' || isPageBorder(edge) || isListStroke(edge) || isHeaderStroke(edge);
@@ -313,6 +327,9 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       edgeIndex = continuation;
     }
     if (routePoints.length < 2) return;
+    // A scanner seam can enter the graph as multiple connected segments.
+    if (!routeEdges.some(edge => edge.source === 'manual' || edge.detector === 'MANUAL') &&
+        isPageBorder({ geometry: routePoints })) return;
     const firstEdge = routeEdges[0] || {};
     const baseId = safeId(firstEdge.id, `pipe_${pipes.length + 1}`);
     let pipeId = baseId;
