@@ -768,6 +768,24 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       }));
     return matches.length === 1 ? matches[0].id : null;
   };
+  const slantedDiameterPipe = (box) => {
+    if (!box || ![box.x, box.y, box.w, box.h].every(Number.isFinite) ||
+        box.w <= 0 || box.h <= 0) return null;
+    const matches = pipes.filter(pipe => pipe.visible !== false && !pipe.reviewOnly &&
+      pipe.points.slice(1).some(([bx, by], i) => {
+        const [ax, ay] = pipe.points[i];
+        const dy = by - ay;
+        if (Math.abs(dy) < box.h * .7 || Math.abs(bx - ax) > Math.abs(dy) * .22) return false;
+        const top = Math.max(Math.min(ay, by), box.y);
+        const bottom = Math.min(Math.max(ay, by), box.y + box.h);
+        if (bottom - top < box.h * .3) return false;
+        const overlapY = (top + bottom) / 2;
+        const pipeX = ax + (bx - ax) * (overlapY - ay) / dy;
+        const gap = Math.max(box.x - pipeX, pipeX - (box.x + box.w));
+        return gap >= box.w * .45 && gap <= box.w * 1.5;
+      }));
+    return matches.length === 1 ? matches[0].id : null;
+  };
   const diameterAssignments = new Map();
   for (const dimension of (Array.isArray(documentModel.dimensions) ? documentModel.dimensions : [])) {
     const label = sourceLabelById.get(String(dimension?.sourceAnnotationId));
@@ -785,13 +803,16 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       : dimension.state === 'primary' && primaryPipeIdsByEdge.get(String(dimension.targetId));
     if (!vertical && !pipeId && dimension.state === 'review' && !dimension.targetId &&
         Array.isArray(dimension.candidateTargetIds)) {
+      if (label.source === 'qwen-slanted-diameter' && dimension.candidateTargetIds.length === 0) {
+        pipeId = slantedDiameterPipe(dimension.bbox);
+      }
       // OCR ambiguity between fragments of the same exported pipe is not
       // ambiguity between pipes. Require two distinct mapped fragments.
       const mappedCandidates = [...new Set(dimension.candidateTargetIds.map(String))]
         .map(id => primaryPipeIdsByEdge.get(id)).filter(Boolean);
       if (mappedCandidates.length >= 2 && new Set(mappedCandidates).size === 1) {
         [pipeId] = mappedCandidates;
-      } else {
+      } else if (mappedCandidates.length > 0) {
         const extension = diameterInkExtension(dimension, new Set(mappedCandidates));
         if (extension) {
           pipeId = extension.id;
