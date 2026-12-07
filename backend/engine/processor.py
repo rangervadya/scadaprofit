@@ -2993,6 +2993,112 @@ def _retry_vertical_diameter_labels(gray, items, qwen_status):
     return confirmed
 
 
+def _slanted_diameter_ink_boxes(gray):
+    """Find a tall slashed ring followed by two rising handwritten ink groups."""
+    _, marks, stats, _ = cv2.connectedComponentsWithStats(
+        (gray < 170).astype(np.uint8), connectivity=8,
+    )
+    parts = stats[1:]
+    found = []
+    for mark_id, (x, y, w, h, _) in enumerate(parts, 1):
+        if not (10 <= w <= 27 and 20 <= h <= 44 and 1.42*w <= h <= 2.4*w):
+            continue
+        glyph = (marks[y:y+h, x:x+w] == mark_id).astype(np.uint8)
+        outside = np.pad(1-glyph, 1, constant_values=1)
+        cv2.floodFill(outside, None, (0, 0), 0, flags=4)
+        if np.count_nonzero(outside) < .08*w*h:
+            continue
+        ys = np.arange(h)
+        centers = np.arange(w//4, w-w//4)
+        slopes = np.array([-.22, -.12, 0, .12, .22])
+        xs = np.rint(centers[:, None, None] + slopes[None, :, None]*(ys-(h-1)/2)).astype(int)
+        valid = ((xs >= 1) & (xs < w-1)).all(axis=-1)
+        hits = glyph[ys[None, None, :, None],
+                     np.clip(xs[..., None] + np.arange(-1, 2), 0, w-1)].any(axis=-1)
+        if not (valid & (hits.mean(axis=-1) >= .8) &
+                (hits[..., h//3:2*h//3].mean(axis=-1) >= .85)).any():
+            continue
+
+        dx = parts[:, 0] + parts[:, 2]/2 - (x+w/2)
+        dy = parts[:, 1] + parts[:, 3]/2 - (y+h/2)
+        candidates = np.flatnonzero(
+            (parts[:, 2] >= max(6, .35*w)) & (parts[:, 2] <= 1.35*w) &
+            (parts[:, 3] >= max(10, .30*h)) & (parts[:, 3] <= .95*h) &
+            (dx >= .8*w) & (dx <= 3.35*w) & (dy >= -1.65*h) & (dy <= -.05*h)
+        )
+        pairs = [(first, second) for first in candidates for second in candidates
+                 if dx[second]-dx[first] >= .6*w and abs(dy[second]/dx[second]-dy[first]/dx[first]) < .45]
+        if not pairs:
+            continue
+        first, second = min(pairs, key=lambda pair: abs(dy[pair[1]]/dx[pair[1]]-dy[pair[0]]/dx[pair[0]]))
+        x0 = max(0, min(x, parts[first, 0], parts[second, 0])-4)
+        y0 = max(0, min(y, parts[first, 1], parts[second, 1])-4)
+        x1 = min(gray.shape[1], max(x+w, *(parts[i, 0]+parts[i, 2] for i in (first, second)))+4)
+        y1 = min(gray.shape[0], max(y+h, *(parts[i, 1]+parts[i, 3] for i in (first, second)))+4)
+        box = dict(zip(('x', 'y', 'w', 'h'), map(int, (x0, y0, x1-x0, y1-y0))))
+        angle = math.degrees(math.atan2(dy[second], dx[second]))
+        found.append((box, angle))
+    return found
+
+
+def _retry_slanted_diameter_labels(gray, items, qwen_status):
+    if not qwen_status.get('available'):
+        return
+    image = Image.fromarray(gray)
+    diameter = re.compile(r'[Øø⌀∅ΦφФф]\s*([1-9][0-9]{0,2})')
+    candidates = _slanted_diameter_ink_boxes(gray)
+    occupied = [item.get('bbox') or {} for item in items if item.get('verified')
+                and diameter.fullmatch(str(item.get('text') or '').strip())]
+    note_boxes = [item.get('bbox') or {} for item in items if item.get('note_row')]
+    url = os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat').strip()
+    model = qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct')
+    timeout = 15
+    calls = confirmed = 0
+
+    for box, angle in candidates[:4]:
+        x, y, w, h = (box[k] for k in ('x', 'y', 'w', 'h'))
+        cx, cy = x+w/2, y+h/2
+        if any(other.get('x', 0) <= cx < other.get('x', 0)+other.get('w', 0) and
+               other.get('y', 0) <= cy < other.get('y', 0)+other.get('h', 0) for other in note_boxes):
+            continue
+        if any(_boxes_overlap(box, other) >= .25 for other in occupied):
+            continue
+        crop = ImageOps.expand(ImageOps.autocontrast(image.crop((x, y, x+w, y+h))), border=10, fill=255)
+        readings = []
+        for rotation in (angle, angle-10, angle+8):
+            if calls >= 9 or not _analysis_has_qwen_budget(timeout, 0, 20):
+                break
+            view = crop.rotate(rotation, expand=True, fillcolor=255, resample=Image.Resampling.BICUBIC)
+            view = view.resize((view.width*4, view.height*4), Image.Resampling.BICUBIC)
+            calls += 1
+            try:
+                result, _, _ = _qwen_call(
+                    view.convert('RGB'),
+                    'Read one handwritten diameter annotation. A circle crossed by a stroke may represent '
+                    'the diameter sign. Return JSON with field "text" containing the visible sign and digits, '
+                    'or an empty string if unclear. Do not infer digits.',
+                    url=url, model=model, timeout=timeout, max_edge=640, num_predict=96,
+                )
+            except (OSError, ValueError, RuntimeError):
+                continue
+            match = diameter.fullmatch(str(result.get('text') or '').strip())
+            if not match:
+                continue
+            readings.append(match[1])
+            if len(set(readings)) > 1:
+                break
+            if len(readings) == 2:
+                items.append({
+                    'bbox': box, 'text': f'Ø{readings[0]}', 'confidence': 70.0,
+                    'verified': True, 'include': True, 'ocr_agreed': True,
+                    'source': 'qwen-slanted-diameter',
+                })
+                occupied.append(box)
+                confirmed += 1
+                break
+    _progress('OCR', f'Slanted diameters: candidates={len(candidates)}, calls={calls}, confirmed={confirmed}')
+
+
 def _retry_length_rows_below_diameters(gray, items, qwen_status):
     """Recover a separate numeric line below a verified diameter for review."""
     diameters = [item for item in items if item.get('source') == 'qwen-diameter-closeup']
@@ -3147,9 +3253,9 @@ def ocr_annotations(
     _progress('OCR', f'Tesseract OCR completed: annotations={len(tesseract_items)}')
     items = qwen_items + tesseract_items
     # Keep the original grayscale tones for faint, narrow diameter strokes.
-    _retry_vertical_diameter_labels(
-        diameter_gray if diameter_gray is not None else gray, items, qwen_status,
-    )
+    source_gray = diameter_gray if diameter_gray is not None else gray
+    _retry_vertical_diameter_labels(source_gray, items, qwen_status)
+    _retry_slanted_diameter_labels(source_gray, items, qwen_status)
     for index, item in enumerate(items, 1):
         item['id'] = f'A{index}'
         recognized = str(item.get('text', ''))
