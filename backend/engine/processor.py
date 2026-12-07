@@ -3604,7 +3604,7 @@ def _recover_linked_length_from_leader(bgr, annotations, document_model):
             continue
         # Duplicate OCR boxes can disagree on the digits while only one box
         # aligns with the leader. Use a stronger reading only when it is unique.
-        stronger_readings = set()
+        stronger_readings = {}
         if dimension.get('confidence', 0) < .72:
             for other in dimensions:
                 other_text = str(other.get('rawText', ''))
@@ -3628,12 +3628,16 @@ def _recover_linked_length_from_leader(bgr, annotations, document_model):
                 overlap_h = max(0, min(y+h, oy+oh) - max(y, oy))
                 if (overlap_w * overlap_h >= .15 * min(w*h, ow*oh)
                         and overlap_h >= .6 * min(h, oh)):
-                    stronger_readings.add(other_text)
+                    source_id = other.get('sourceAnnotationId')
+                    source_ids = stronger_readings.setdefault(other_text, set())
+                    if source_id is not None:
+                        source_ids.add(str(source_id))
         if len(stronger_readings) > 1:
             continue
         if stronger_readings:
-            reading = stronger_readings.pop()
+            reading, source_ids = stronger_readings.popitem()
             dimension.update(rawText=reading, text=reading, value=int(reading))
+            dimension['additionalSourceAnnotationIds'] = sorted(source_ids)
         recovered.append((a, b))
         dimension['state'] = 'review'
         dimension['rasterSpan'] = {'a': list(a), 'b': list(b)}

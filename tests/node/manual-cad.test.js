@@ -521,3 +521,29 @@ test('imports a handwritten note as one left-aligned editable review label', () 
   assert.doesNotMatch(renderManualCadSvg(project), /5344/);
   assert.doesNotMatch(renderManualCadDxf(project), /5344/);
 });
+
+test('recovered length replaces the OCR labels used to read it and preserves unrelated equal text', () => {
+  const box = { x: 166, y: 450, w: 48, h: 26 };
+  const graph = {
+    image: { width: 800, height: 600 },
+    documentModel: {
+      labels: [
+        { id: 'weak', text: '1800', bbox: box },
+        { id: 'A18', text: '1900', bbox: box },
+        { id: 'elsewhere', text: '1900', bbox: { ...box, x: 600 } }
+      ],
+      dimensions: [
+        { id: 'D6', kind: 'length', state: 'review', rawText: '1900', sourceAnnotationId: 'weak',
+          additionalSourceAnnotationIds: ['A18'], bbox: box,
+          rasterSpan: { a: [104, 475], b: [180, 465] } },
+        { id: 'D1', kind: 'length', state: 'primary', rawText: '1900', sourceAnnotationId: 'A18', bbox: box }
+      ]
+    }
+  };
+  const cad = createManualCadProjectFromGraph(graph);
+  assert.deepEqual(cad.dimensions.map(d => d.text), ['1900']);
+  assert.deepEqual(cad.labels.map(l => l.id), ['elsewhere']);
+  graph.documentModel.labels.pop();
+  const dxf = renderManualCadDxf(createManualCadProjectFromGraph(graph)).toString().split(/\r?\n/);
+  assert.equal(dxf.filter((code, i) => i % 2 === 0 && code.trim() === '1' && dxf[i + 1] === '1900').length, 1);
+});

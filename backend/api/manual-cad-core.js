@@ -843,8 +843,16 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       dimensions.push({ id: safeId(dimension.id, `dimension_${dimensions.length + 1}`), a, b, text: value,
         ...(inferred && !dimension.a && !dimension.b ? { side: inferred.side } : {}),
       });
-      const labelIndex = labels.findIndex(label => label.id === dimension.sourceAnnotationId);
-      if (labelIndex >= 0) labels.splice(labelIndex, 1);
+      const sourceIds = [dimension.sourceAnnotationId];
+      if (Array.isArray(dimension.additionalSourceAnnotationIds)) {
+        sourceIds.push(...dimension.additionalSourceAnnotationIds);
+      }
+      for (const id of sourceIds) {
+        if (id == null) continue;
+        seenLabelIds.add(String(id));
+        const labelIndex = labels.findIndex(label => label.id === safeId(id, 'ocr'));
+        if (labelIndex >= 0) labels.splice(labelIndex, 1);
+      }
       continue;
     }
     if (dimension?.sourceAnnotationId && seenLabelIds.has(String(dimension.sourceAnnotationId))) continue;
