@@ -732,6 +732,23 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     }
     return proposals.length === 1 ? proposals[0] : null;
   };
+  const verticalDiameterPipe = (box) => {
+    if (!box || ![box.x, box.y, box.w, box.h].every(Number.isFinite) ||
+        box.w <= 0 || box.h < 1.4 * box.w) return null;
+    const centerY = box.y + box.h / 2;
+    const matches = pipes.filter(pipe => pipe.visible !== false && !pipe.reviewOnly &&
+      pipe.points.slice(1).some(([bx, by], i) => {
+        const [ax, ay] = pipe.points[i];
+        const dy = by - ay;
+        if (Math.abs(dy) < box.h || Math.abs(bx - ax) > Math.abs(dy) * .22) return false;
+        const overlap = Math.min(Math.max(ay, by), box.y + box.h) - Math.max(Math.min(ay, by), box.y);
+        if (overlap < box.h * .8) return false;
+        const pipeX = ax + (bx - ax) * (centerY - ay) / dy;
+        const gap = Math.max(box.x - pipeX, pipeX - (box.x + box.w));
+        return gap >= box.w * .25 && gap <= box.w * 2.5;
+      }));
+    return matches.length === 1 ? matches[0].id : null;
+  };
   const diameterAssignments = new Map();
   for (const dimension of (Array.isArray(documentModel.dimensions) ? documentModel.dimensions : [])) {
     const label = sourceLabelById.get(String(dimension?.sourceAnnotationId));
@@ -739,8 +756,15 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
         label?.state !== 'primary' || label.ocrAgreed !== true || label.noteRow === true) continue;
     const match = String(dimension.rawText || '').trim().match(/^(?:DN|ДУ|Ø|⌀)\s*([1-9]\d{0,3})(?:\s*(?:мм|mm))?$/iu);
     if (!match || Number(match[1]) !== Number(dimension.value)) continue;
-    let pipeId = dimension.state === 'primary' && primaryPipeIdsByEdge.get(String(dimension.targetId));
-    if (!pipeId && dimension.state === 'review' && !dimension.targetId &&
+    const vertical = label.source === 'qwen-vertical-diameter';
+    if (vertical) {
+      const caption = labels.find(item => item.id === safeId(label.id, 'ocr'));
+      if (caption) caption.reviewOnly = true;
+    }
+    let pipeId = vertical
+      ? verticalDiameterPipe(dimension.bbox)
+      : dimension.state === 'primary' && primaryPipeIdsByEdge.get(String(dimension.targetId));
+    if (!vertical && !pipeId && dimension.state === 'review' && !dimension.targetId &&
         Array.isArray(dimension.candidateTargetIds)) {
       // OCR ambiguity between fragments of the same exported pipe is not
       // ambiguity between pipes. Require two distinct mapped fragments.

@@ -547,3 +547,33 @@ test('recovered length replaces the OCR labels used to read it and preserves unr
   const dxf = renderManualCadDxf(createManualCadProjectFromGraph(graph)).toString().split(/\r?\n/);
   assert.equal(dxf.filter((code, i) => i % 2 === 0 && code.trim() === '1' && dxf[i + 1] === '1900').length, 1);
 });
+
+test('binds a recovered vertical diameter to the unique parallel CAD pipe', () => {
+  const box = { x: 283, y: 830, w: 24, h: 61 };
+  const makeEdge = (id, geometry) => ({ id, geometry, cad_include: true, source: 'manual', detector: 'MANUAL' });
+  const graph = {
+    image: { width: 1682, height: 1190 },
+    edges: [
+      makeEdge('E22', [[338.83, 908.04], [334.09, 802.88], [315.62, 804.01]]),
+      makeEdge('E43', [[328.92, 903.78], [354.12, 897.9]]),
+      makeEdge('E169', [[287.87, 804.89], [320.87, 800.89]]),
+      makeEdge('E11', [[387.28, 902.99], [380.54, 767.07]])
+    ],
+    documentModel: {
+      labels: [{ id: 'A93', text: 'Ø50', bbox: box, state: 'primary',
+        ocrAgreed: true, source: 'qwen-vertical-diameter' }],
+      dimensions: [{ id: 'D50', kind: 'diameter', value: 50, rawText: 'Ø50',
+        bbox: box, sourceAnnotationId: 'A93', state: 'review', candidateTargetIds: ['E43', 'E169'] }]
+    }
+  };
+
+  const cad = createManualCadProjectFromGraph(graph);
+  assert.deepEqual(cad.pipes.filter(p => p.diameter).map(p => [p.id, p.diameter]), [['E22', '50']]);
+  assert.match(renderManualCadDxf(cad).toString(), /DN 50/);
+
+  graph.edges.push(makeEdge('ambiguous', [[263, 910], [263, 805]]));
+  const ambiguous = createManualCadProjectFromGraph(graph);
+  assert.equal(ambiguous.pipes.some(p => p.diameter), false);
+  assert.equal(ambiguous.labels.find(l => l.id === 'A93')?.reviewOnly, true);
+  assert.doesNotMatch(renderManualCadDxf(ambiguous).toString(), /DN 50/);
+});
