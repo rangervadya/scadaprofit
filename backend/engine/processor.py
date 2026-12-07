@@ -3058,7 +3058,42 @@ def _retry_slanted_diameter_labels(gray, items, qwen_status):
     url = os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat').strip()
     model = qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct')
     timeout = 15
-    calls = confirmed = 0
+    max_calls = 9
+    calls = confirmed = fallback_confirmed = 0
+    retry_without_autocontrast = []
+    diameter_prompt = (
+        'Read one handwritten diameter annotation. Return JSON with field "text" containing the visible '
+        'sign and digits, or an empty string if unclear. Do not infer digits.'
+    )
+    digits_prompt = (
+        'Transcribe the two handwritten digits in this crop. Return JSON with field "text" containing '
+        'only the digits. If either digit is unclear, return an empty string. Do not guess.'
+    )
+
+    def read_crop(crop, rotation, prompt):
+        nonlocal calls
+        view = ImageOps.expand(crop, border=10, fill='white')
+        view = view.rotate(rotation, expand=True, fillcolor='white', resample=Image.Resampling.BICUBIC)
+        view = view.resize((view.width*4, view.height*4), Image.Resampling.BICUBIC)
+        calls += 1
+        try:
+            result, _, _ = _qwen_call(
+                view.convert('RGB'), prompt,
+                url=url, model=model, timeout=timeout, max_edge=640, num_predict=96,
+            )
+        except (OSError, ValueError, RuntimeError):
+            return ''
+        return str(result.get('text') or '').strip()
+
+    def confirm(box, value):
+        nonlocal confirmed
+        items.append({
+            'bbox': box, 'text': f'Ø{value}', 'confidence': 70.0,
+            'verified': True, 'include': True, 'ocr_agreed': True,
+            'source': 'qwen-slanted-diameter',
+        })
+        occupied.append(box)
+        confirmed += 1
 
     for box, angle in candidates[:4]:
         x, y, w, h = (box[k] for k in ('x', 'y', 'w', 'h'))
@@ -3068,40 +3103,48 @@ def _retry_slanted_diameter_labels(gray, items, qwen_status):
             continue
         if any(_boxes_overlap(box, other) >= .25 for other in occupied):
             continue
-        crop = ImageOps.expand(ImageOps.autocontrast(image.crop((x, y, x+w, y+h))), border=10, fill=255)
+        crop = image.crop((x, y, x+w, y+h))
+        contrast_crop = ImageOps.autocontrast(crop)
         readings = []
         for rotation in (angle, angle-10, angle+8):
-            if calls >= 9 or not _analysis_has_qwen_budget(timeout, 0, 20):
+            if calls >= max_calls or not _analysis_has_qwen_budget(timeout, 0, 20):
                 break
-            view = crop.rotate(rotation, expand=True, fillcolor=255, resample=Image.Resampling.BICUBIC)
-            view = view.resize((view.width*4, view.height*4), Image.Resampling.BICUBIC)
-            calls += 1
-            try:
-                result, _, _ = _qwen_call(
-                    view.convert('RGB'),
-                    'Read one handwritten diameter annotation. A circle crossed by a stroke may represent '
-                    'the diameter sign. Return JSON with field "text" containing the visible sign and digits, '
-                    'or an empty string if unclear. Do not infer digits.',
-                    url=url, model=model, timeout=timeout, max_edge=640, num_predict=96,
-                )
-            except (OSError, ValueError, RuntimeError):
-                continue
-            match = diameter.fullmatch(str(result.get('text') or '').strip())
+            match = diameter.fullmatch(read_crop(
+                contrast_crop, rotation,
+                'Read one handwritten diameter annotation. A circle crossed by a stroke may represent '
+                'the diameter sign. Return JSON with field "text" containing the visible sign and digits, '
+                'or an empty string if unclear. Do not infer digits.',
+            ))
             if not match:
                 continue
             readings.append(match[1])
             if len(set(readings)) > 1:
                 break
             if len(readings) == 2:
-                items.append({
-                    'bbox': box, 'text': f'Ø{readings[0]}', 'confidence': 70.0,
-                    'verified': True, 'include': True, 'ocr_agreed': True,
-                    'source': 'qwen-slanted-diameter',
-                })
-                occupied.append(box)
-                confirmed += 1
+                confirm(box, readings[0])
                 break
-    _progress('OCR', f'Slanted diameters: candidates={len(candidates)}, calls={calls}, confirmed={confirmed}')
+        if not readings:
+            retry_without_autocontrast.append((box, crop, angle))
+
+    for box, crop, angle in retry_without_autocontrast:
+        if calls+2 > max_calls or not _analysis_has_qwen_budget(2*timeout, 0, 20):
+            break
+        if any(_boxes_overlap(box, other) >= .25 for other in occupied):
+            continue
+        rotation = round(angle)-11
+        match = diameter.fullmatch(read_crop(crop.convert('RGB'), rotation, diameter_prompt))
+        if not match or len(match[1]) != 2:
+            continue
+        if not _analysis_has_qwen_budget(timeout, 0, 20):
+            break
+        # The detected label rises to the right of the diameter sign.
+        digits = crop.crop((round(.31*crop.width), 0, crop.width, round(.71*crop.height)))
+        if read_crop(digits.convert('RGB'), rotation, digits_prompt) == match[1]:
+            confirm(box, match[1])
+            fallback_confirmed += 1
+
+    _progress('OCR', f'Slanted diameters: candidates={len(candidates)}, calls={calls}, '
+                     f'confirmed={confirmed}, fallback_confirmed={fallback_confirmed}')
 
 
 def _retry_length_rows_below_diameters(gray, items, qwen_status):
