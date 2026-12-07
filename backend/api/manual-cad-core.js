@@ -1019,7 +1019,8 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
         Number(dimension.rawText) !== dimension.value || !box ||
         ![box.x, box.y, box.w, box.h].every(Number.isFinite) || box.w <= 0 || box.h <= 0) return null;
 
-    const segments = pipes.filter(pipe => pipe.visible !== false && !pipe.reviewOnly && pipe.kind === 'pipe')
+    const segments = pipes.filter(pipe => pipe.visible !== false && !pipe.reviewOnly &&
+      (pipe.kind === 'pipe' || (pipe.kind === 'branch' && pipe.source === 'anchored-ink-branch')))
       .flatMap(pipe => pipe.points.slice(1).map((end, i) => {
         const start = pipe.points[i];
         return start[0] <= end[0] ? [start, end] : [end, start];
