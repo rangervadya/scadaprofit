@@ -786,6 +786,36 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       }));
     return matches.length === 1 ? matches[0].id : null;
   };
+  const bendsBelowDiameter = (box) => {
+    if (!box || ![box.x, box.y, box.w, box.h].every(Number.isFinite) ||
+        box.w <= 0 || box.h <= 0) return [];
+    const lower = box.y + box.h;
+    const vertices = new Map();
+    for (const pipe of pipes) {
+      if (pipe.visible === false || pipe.reviewOnly || pipe.kind === 'riser') continue;
+      pipe.points.forEach(([x, y], i) => {
+        if (x < box.x || x > box.x + box.w ||
+            y < lower + box.h * .5 || y > lower + box.h * 1.4) return;
+        const key = `${x},${y}`;
+        const sides = vertices.get(key) ?? [];
+        for (const point of [pipe.points[i - 1], pipe.points[i + 1]]) {
+          if (!point) continue;
+          const dx = point[0] - x;
+          const dy = point[1] - y;
+          const length = Math.hypot(dx, dy);
+          if (length >= box.h * .65) sides.push({ pipe, dx: dx / length, dy: dy / length });
+        }
+        vertices.set(key, sides);
+      });
+    }
+    return [...vertices.values()].filter(sides => {
+      if (sides.length !== 2 || sides[0].pipe === sides[1].pipe) return false;
+      const [left, right] = [...sides].sort((a, b) => a.dx - b.dx);
+      const dot = left.dx * right.dx + left.dy * right.dy;
+      return left.dx < -.55 && right.dx > .55 && dot > -.95 && dot < -.45;
+    }).map(sides => sides.map(side => side.pipe));
+  };
+  const bendDiameters = [];
   const diameterAssignments = new Map();
   for (const dimension of (Array.isArray(documentModel.dimensions) ? documentModel.dimensions : [])) {
     const label = sourceLabelById.get(String(dimension?.sourceAnnotationId));
@@ -820,7 +850,14 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
         }
       }
     }
-    if (!pipeId) continue;
+    if (!pipeId) {
+      if (label.source === 'qwen-slanted-diameter' && dimension.state === 'review' && !dimension.targetId) {
+        const bends = bendsBelowDiameter(dimension.bbox);
+        const caption = labels.find(item => item.id === safeId(label.id, 'ocr') && !item.reviewOnly);
+        if (bends.length === 1 && caption) bendDiameters.push({ pipes: bends[0], caption, value: match[1] });
+      }
+      continue;
+    }
     if (!diameterAssignments.has(pipeId)) diameterAssignments.set(pipeId, []);
     diameterAssignments.get(pipeId).push({ value: match[1], labelId: safeId(label.id, 'ocr') });
   }
@@ -840,6 +877,20 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     for (let index = labels.length - 1; index >= 0; index -= 1) {
       if (assignedIds.has(labels[index].id)) labels.splice(index, 1);
     }
+  }
+
+  const bendPipeUse = new Map();
+  for (const bend of bendDiameters) {
+    for (const pipe of bend.pipes) bendPipeUse.set(pipe.id, (bendPipeUse.get(pipe.id) ?? 0) + 1);
+  }
+  for (const { pipes: bendPipes, caption, value } of bendDiameters) {
+    if (bendPipes.some(pipe => bendPipeUse.get(pipe.id) !== 1 || diameterAssignments.has(pipe.id) ||
+        (pipe.diameter && pipe.diameter !== value))) continue;
+    for (const pipe of bendPipes) {
+      pipe.diameter = value;
+      pipe.suppressDiameterLabel = true;
+    }
+    caption.text = `DN ${value}`;
   }
 
   // A horizontal length caption may describe the straight run between
@@ -1088,6 +1139,7 @@ export function normalizeManualCadProject(input, existing = null) {
       })) : undefined,
       name: text(raw.name, 80),
       diameter: text(raw.diameter, 32),
+      ...(raw.suppressDiameterLabel === true ? { suppressDiameterLabel: true } : {}),
       kind: ['branch', 'riser'].includes(raw.kind) ? raw.kind : 'pipe',
       points,
       visible: raw.visible !== false,
@@ -1307,10 +1359,10 @@ export function renderManualCadSvg(rawProject, { includeReview = false } = {}) {
     parts.push(`<text x="${fmt(x)}" y="${fmt(y)}" font-size="${fmt(label.size * scale)}" text-anchor="${label.anchor}" transform="rotate(${fmt(label.rotation)} ${fmt(x)} ${fmt(y)})">${esc(label.text)}</text>`);
   }
   for (const pipe of project.pipes) {
-    if (!pipe.name && !pipe.diameter) continue;
+    if (!pipe.name && (!pipe.diameter || pipe.suppressDiameterLabel)) continue;
     const p = pipe.points[Math.floor((pipe.points.length - 1) / 2)];
     const [x, y] = map(p);
-    const lineText = [pipe.name, pipe.diameter ? `DN ${pipe.diameter}` : ''].filter(Boolean).join(' · ');
+    const lineText = [pipe.name, pipe.diameter && !pipe.suppressDiameterLabel ? `DN ${pipe.diameter}` : ''].filter(Boolean).join(' · ');
     parts.push(`<text x="${fmt(x + 1.5)}" y="${fmt(y - 1.3)}" font-size="2.1">${esc(lineText)}</text>`);
   }
   parts.push('</g>');
@@ -1397,9 +1449,9 @@ function renderLpgCadR1Svg(project, { includeReview = false } = {}) {
     parts.push(`<text x="${fmt(x)}" y="${fmt(y)}" font-size="${fmt(label.size * scale)}" text-anchor="${label.anchor}" transform="rotate(${fmt(label.rotation)} ${fmt(x)} ${fmt(y)})">${esc(label.text)}</text>`);
   }
   for (const pipe of project.pipes) {
-    if (pipe.visible === false || pipe.reviewOnly || (!pipe.name && !pipe.diameter)) continue;
+    if (pipe.visible === false || pipe.reviewOnly || (!pipe.name && (!pipe.diameter || pipe.suppressDiameterLabel))) continue;
     const [x, y] = map(pipe.points[Math.floor((pipe.points.length - 1) / 2)]);
-    parts.push(`<text x="${fmt(x + 1.2)}" y="${fmt(y - 1.0)}" font-size="1.9">${esc([pipe.name, pipe.diameter ? `DN ${pipe.diameter}` : ''].filter(Boolean).join(' · '))}</text>`);
+    parts.push(`<text x="${fmt(x + 1.2)}" y="${fmt(y - 1.0)}" font-size="1.9">${esc([pipe.name, pipe.diameter && !pipe.suppressDiameterLabel ? `DN ${pipe.diameter}` : ''].filter(Boolean).join(' · '))}</text>`);
   }
   parts.push('</g>');
 
@@ -1560,9 +1612,9 @@ export function renderManualCadDxf(rawProject) {
   for (const pipe of project.pipes) {
     if (pipe.visible === false || pipe.reviewOnly) continue;
     addDxfPipe(out, 'PIPE_MAIN', pipe.points.map(dxfPoint));
-    if (pipe.name || pipe.diameter) {
+    if (pipe.name || (pipe.diameter && !pipe.suppressDiameterLabel)) {
       const p = dxfPoint(pipe.points[Math.floor((pipe.points.length - 1) / 2)]);
-      addDxfText(out, 'TEXT', [pipe.name, pipe.diameter ? `DN ${pipe.diameter}` : ''].filter(Boolean).join(' / '), p, 2.2);
+      addDxfText(out, 'TEXT', [pipe.name, pipe.diameter && !pipe.suppressDiameterLabel ? `DN ${pipe.diameter}` : ''].filter(Boolean).join(' / '), p, 2.2);
     }
   }
   for (const junction of project.junctions) addDxfCircle(out, 'JUNCTIONS', dxfPoint([junction.x, junction.y]), 0.7);
@@ -1618,9 +1670,9 @@ function renderLpgCadR1Dxf(project) {
     const layer = pipe.kind === 'riser' ? 'RISERS' : pipe.kind === 'branch' ? 'BRANCH' : 'PIPE_MAIN';
     const points = pipe.points.map(toDxf);
     addDxfPipe(out, layer, points);
-    if (pipe.name || pipe.diameter) {
+    if (pipe.name || (pipe.diameter && !pipe.suppressDiameterLabel)) {
       const p = points[Math.floor((points.length - 1) / 2)];
-      addDxfText(out, 'TEXT', [pipe.name, pipe.diameter ? `DN ${pipe.diameter}` : ''].filter(Boolean).join(' · '), [p[0] + 1, p[1] + 1], 1.8);
+      addDxfText(out, 'TEXT', [pipe.name, pipe.diameter && !pipe.suppressDiameterLabel ? `DN ${pipe.diameter}` : ''].filter(Boolean).join(' · '), [p[0] + 1, p[1] + 1], 1.8);
     }
   }
   if (riserLayout) {
