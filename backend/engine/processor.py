@@ -3792,8 +3792,15 @@ def _propose_missing_diagonal_lengths(bgr, edges, document_model, qwen_status):
         if support >= .75:
             candidates.append((support, length, edge_id, a, b))
 
+    def ink_fraction(points):
+        xs, ys = np.rint(points).astype(int).T
+        if not ((xs >= 0) & (xs < width) & (ys >= 0) & (ys < height)).all():
+            return None
+        return float(ink[ys, xs].mean())
+
     attempts = 0
-    for _, length, edge_id, a, b in sorted(candidates, key=lambda item: (-item[0], -item[1], item[2])):
+    confirmation_attempted = False
+    for support, length, edge_id, a, b in sorted(candidates, key=lambda item: (-item[0], -item[1], item[2])):
         if attempts >= 3 or not _analysis_has_qwen_budget(20, 0, 5):
             break
         direction = (b-a)/length
@@ -3828,13 +3835,38 @@ def _propose_missing_diagonal_lengths(bgr, edges, document_model, qwen_status):
                and math.dist(center, [item['bbox']['x'], item['bbox']['y']]) <= .25*length
                for item in dimensions):
             continue
+        span = {'a': a.tolist(), 'b': b.tolist()}
+        confirmation = {}
+        if support >= .85 and not confirmation_attempted and _analysis_has_qwen_budget(20, 0, 5):
+            inside_a = ink_fraction(a + np.arange(3, 11)[:, None]*direction)
+            inside_b = ink_fraction(b - np.arange(3, 11)[:, None]*direction)
+            outside_a = ink_fraction(a - np.arange(6, 23)[:, None]*direction)
+            outside_b = ink_fraction(b + np.arange(6, 23)[:, None]*direction)
+            if (None not in (inside_a, inside_b, outside_a, outside_b)
+                    and min(inside_a, inside_b) >= .6 and max(outside_a, outside_b) <= .15):
+                confirmation_attempted = True
+                crop_gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                _, high_contrast = cv2.threshold(crop_gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+                try:
+                    check, _, _ = _qwen_call(
+                        Image.fromarray(high_contrast).convert('RGB'),
+                        'Read the single handwritten integer. Return JSON with field "text". '
+                        'Use an empty string if any digit is unclear or if there is more than one number.',
+                        url=os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat').strip(),
+                        model=qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct'),
+                        timeout=20, max_edge=640, num_predict=128,
+                    )
+                    if str(check.get('text') or '').strip() == reading:
+                        confirmation = {'rasterSpan': span}
+                except (OSError, ValueError, RuntimeError):
+                    pass
         dimensions.append({
             'id': f'proposal_length_{edge_id}', 'kind': 'length', 'state': 'review',
             'targetId': edge_id, 'rawText': reading, 'text': reading, 'value': int(reading),
             'verified': False, 'include': False, 'source': 'qwen-diagonal-length-proposal',
             'bbox': {'x': float(center[0]-10), 'y': float(center[1]-8), 'w': 20, 'h': 16},
-            # Review geometry is intentionally separate from rasterSpan, which exports.
-            'candidateSpan': {'a': a.tolist(), 'b': b.tolist()},
+            'candidateSpan': span,
+            **confirmation,
         })
 
 
