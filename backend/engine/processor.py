@@ -2950,7 +2950,13 @@ def _retry_length_rows_below_diameters(gray, items, qwen_status):
     return recovered
 
 
-def ocr_annotations(image_path: str, gray: np.ndarray, checkpoint_dir: str | Path | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def ocr_annotations(
+    image_path: str,
+    gray: np.ndarray,
+    checkpoint_dir: str | Path | None = None,
+    *,
+    diameter_gray: np.ndarray | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run local Qwen OCR first and Tesseract as a complementary local OCR channel.
 
     Cloud providers are deliberately not part of the normal reconstruction path.
@@ -3047,7 +3053,10 @@ def ocr_annotations(image_path: str, gray: np.ndarray, checkpoint_dir: str | Pat
 
     _progress('OCR', f'Tesseract OCR completed: annotations={len(tesseract_items)}')
     items = qwen_items + tesseract_items
-    _retry_vertical_diameter_labels(gray, items, qwen_status)
+    # Keep the original grayscale tones for faint, narrow diameter strokes.
+    _retry_vertical_diameter_labels(
+        diameter_gray if diameter_gray is not None else gray, items, qwen_status,
+    )
     for index, item in enumerate(items, 1):
         item['id'] = f'A{index}'
         recognized = str(item.get('text', ''))
@@ -6083,7 +6092,10 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
     stage_started = time.perf_counter()
     checkpoint_dir = Path(out_dir) / '.checkpoints'
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
-    annotations, ocr_status = ocr_annotations(prepared_input_path, gray, checkpoint_dir=checkpoint_dir)
+    annotations, ocr_status = ocr_annotations(
+        prepared_input_path, gray, checkpoint_dir=checkpoint_dir,
+        diameter_gray=cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY),
+    )
     timings_ms['ocr'] = round((time.perf_counter() - stage_started) * 1000.0, 1)
     _progress('OCR', f'OCR pipeline completed: annotations={len(annotations)}; local Qwen={ocr_status.get("qwen", {}).get("successful_tiles", 0)}/{ocr_status.get("qwen", {}).get("tiles", 0)}; Tesseract={ocr_status.get("tesseract", {}).get("annotations", 0)}; {timings_ms["ocr"]:.1f} ms')
     qwen_ocr_complete = _qwen_stage_is_complete(ocr_status.get('qwen'))
