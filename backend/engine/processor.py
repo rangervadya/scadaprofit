@@ -25,7 +25,7 @@ from typing import Any
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 from structured_model import build_document_model
 from recognition_channels import split_recognition_channels
@@ -2813,6 +2813,37 @@ def _vertical_diameter_ink_boxes(gray):
     return [box for _, box in kept]
 
 
+def _has_complete_vertical_diameter_ink(rotated):
+    """Check a glyph-centered crop for a slash and two digit-sized ink groups."""
+    pixels = np.asarray(rotated)
+    glyph_h = rotated.height - 14
+    glyph_w, remainder = divmod(rotated.width - 5, 4)
+    if remainder or glyph_h < 7 or glyph_w < 9:
+        return False
+
+    xs = np.arange(5, 5 + glyph_w)
+    slopes = np.arange(-.55, .56, .05)
+    centers = 7 + glyph_h * np.arange(.36, .64, .04)
+    ys = np.rint(centers[:, None, None] + slopes[None, :, None] * (xs - xs.mean())).astype(int)
+    if ys.min() < 0 or ys.max() >= rotated.height:
+        return False
+    hits = pixels[ys, xs] < 185
+    third = len(xs) // 3
+    if not ((hits.mean(axis=-1) >= .9) & hits[..., third:-third].all(axis=-1)).any():
+        return False
+
+    _, _, stats, _ = cv2.connectedComponentsWithStats((pixels < 175).astype(np.uint8))
+    groups = [
+        x for x, y, w, h, area in stats[1:]
+        if 5 + glyph_w - 3 <= x <= 5 + glyph_w * 2.7
+        and x + w < rotated.width
+        and 5 <= y <= 7 + glyph_h * .9 and y + h <= 7 + glyph_h * 1.65
+        and .4 * glyph_h <= h <= 1.4 * glyph_h
+        and .3 * glyph_h <= w <= 2 * glyph_h and area >= 10
+    ]
+    return len(groups) == 2 and max(groups) - min(groups) >= .5 * glyph_h
+
+
 def _retry_vertical_diameter_labels(gray, items, qwen_status):
     """Retry narrow OCR boxes after rotating the annotation to horizontal."""
     if not qwen_status.get('available'):
@@ -2848,11 +2879,21 @@ def _retry_vertical_diameter_labels(gray, items, qwen_status):
     url = os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat').strip()
     model = qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct')
     timeout = 15
-    calls = confirmed = 0
+    calls = confirmed = contextual = 0
+    context_candidates = []
 
-    def read(crop, prompt):
+    def record(item, digits, from_ink):
+        nonlocal confirmed
+        item.update(text=f'Ø{digits}', verified=True, include=True, ocr_agreed=True,
+                    source='qwen-vertical-diameter')
+        if from_ink:
+            items.append(item)
+        occupied.append(item['bbox'])
+        confirmed += 1
+
+    def read(crop, prompt, limit=12):
         nonlocal calls
-        if calls >= 12 or not _analysis_has_qwen_budget(timeout, 0, 20):
+        if calls >= limit or not _analysis_has_qwen_budget(timeout, 0, 20):
             return ''
         calls += 1
         try:
@@ -2879,6 +2920,10 @@ def _retry_vertical_diameter_labels(gray, items, qwen_status):
                 'Return JSON with field "text". If the sign or any digit is unclear, use an empty string.',
             ))
             if not result:
+                if priority == .5:
+                    unpadded = image.crop((x, y, x + w, y + h)).rotate(270, expand=True)
+                    if _has_complete_vertical_diameter_ink(unpadded):
+                        context_candidates.append((item, unpadded))
                 continue
             digits = read(
                 ImageOps.autocontrast(rotated),
@@ -2889,14 +2934,62 @@ def _retry_vertical_diameter_labels(gray, items, qwen_status):
                 continue
             if any(_boxes_overlap(item['bbox'], other) >= .25 for other in occupied):
                 break
-            item.update(text=f'Ø{digits}', verified=True, include=True, ocr_agreed=True,
-                        source='qwen-vertical-diameter')
-            if priority == .5:
-                items.append(item)
-            occupied.append(item['bbox'])
-            confirmed += 1
+            record(item, digits, priority == .5)
             break
-    _progress('OCR', f'Vertical diameters: ink_boxes={len(ink_boxes)}, candidates={len(candidates)}, calls={calls}, confirmed={confirmed}')
+
+    references = {}
+    if context_candidates:
+        for item in items:
+            if not (item.get('verified') and item.get('include') and item.get('ocr_agreed')) or item.get('note_row'):
+                continue
+            match = diameter.fullmatch(str(item.get('text') or '').strip())
+            box = item.get('bbox') or {}
+            coords = [box.get(key) for key in ('x', 'y', 'w', 'h')]
+            if not match or match[1] in references or not all(
+                isinstance(value, (int, float)) and math.isfinite(value) for value in coords
+            ):
+                continue
+            x, y, w, h = coords
+            if min(w, h) < 6 or not (0 <= x < x+w <= image.width and 0 <= y < y+h <= image.height):
+                continue
+            sample = image.crop((x, y, x+w, y+h))
+            if h >= 1.4*w:
+                if item.get('source') != 'qwen-vertical-diameter':
+                    continue
+                sample = sample.rotate(270, expand=True)
+            references[match[1]] = sample
+            if len(references) == 2:
+                break
+
+    prompt = (
+        'Read only the bottom image marked TARGET. The top images show handwriting examples from the same sheet. '
+        'Do not copy their values. Return JSON with field "text". If TARGET has a visible diameter sign '
+        'followed by legible digits, return the sign and digits. Otherwise return an empty string.'
+    )
+    if references:
+        for item, crop in context_candidates[:2]:
+            if any(_boxes_overlap(item['bbox'], other) >= .25 for other in occupied):
+                continue
+            readings = []
+            for target in (crop, ImageOps.autocontrast(crop)):
+                panel = Image.new('RGB', (410, 390), 'white')
+                draw = ImageDraw.Draw(panel)
+                rows = [(f'Reference: diameter {value}', sample) for value, sample in references.items()]
+                for row, (caption, sample) in enumerate(rows + [('TARGET', target)]):
+                    draw.text((10, row*130+6), caption, fill='black')
+                    enlarged = sample.resize((sample.width*4, sample.height*4), Image.Resampling.BICUBIC)
+                    panel.paste(ImageOps.contain(enlarged, (280, 100)).convert('RGB'), (12, row*130+24))
+                match = diameter.fullmatch(read(panel, prompt, limit=16))
+                if not match or len(match[1]) != 2:
+                    break
+                readings.append(match[1])
+            if len(readings) == 2 and readings[0] == readings[1]:
+                record(item, readings[0], True)
+                contextual += 1
+
+    _progress('OCR', f'Vertical diameters: ink_boxes={len(ink_boxes)}, candidates={len(candidates)}, '
+                     f'calls={calls}, confirmed={confirmed}, context_candidates={len(context_candidates)}, '
+                     f'context_confirmed={contextual}')
     return confirmed
 
 
