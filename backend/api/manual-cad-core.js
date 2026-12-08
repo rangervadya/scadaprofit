@@ -561,6 +561,27 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     pipes.push({ id, points: [a, b], kind: first.kind, name: '', diameter: '',
       visible: true, source: 'ink-supported-gap', reviewOnly: false });
   }
+  for (const detour of (Array.isArray(graph?.inkSupportedRouteDetours) ? graph.inkSupportedRouteDetours : [])) {
+    if (detour?.gapEdgeIds?.length !== 2 || detour?.points?.length !== 4) continue;
+    const [leftId, rightId] = detour.gapEdgeIds.map(id => primaryPipeIdsByEdge.get(String(id)));
+    const replacedId = String(detour.replacedEdgeId);
+    const pipe = pipesByGapId.get(leftId);
+    const replaced = pipesByGapId.get(replacedId);
+    const points = detour.points.map(p => point(p, width, height));
+    if (!pipe || leftId !== rightId || !replaced || pipe === replaced ||
+        pipe.source !== 'ink-supported-gap' || replaced.reviewOnly ||
+        pipe.kind !== replaced.kind || pipe.name !== replaced.name || pipe.diameter !== replaced.diameter ||
+        replaced.points.length !== 2 || primaryPipeIdsByEdge.get(replacedId) !== replacedId ||
+        points.some(p => !p) || !replaced.points.some(p => distance2d(p, points[3]) <= .75)) continue;
+    const start = pipe.points.findIndex(p => distance2d(p, points[0]) <= .75);
+    if ((start !== 0 && start !== pipe.points.length - 1) ||
+        points.slice(1).some((p, i) => isExcludedStroke({ geometry: [points[i], p] }))) continue;
+    const orientation = start === 0 ? [...pipe.points].reverse() : pipe.points;
+    pipe.points = [...orientation, ...points.slice(1)];
+    primaryPipeIdsByEdge.set(replacedId, pipe.id);
+    pipesByGapId.delete(replacedId);
+    pipes.splice(pipes.indexOf(replaced), 1);
+  }
   const primaryStrokeSegments = pipes.filter(pipe => pipe.visible !== false && !pipe.reviewOnly)
     .flatMap(pipe => pipe.points.slice(1).map((end, index) => [pipe.points[index], end]));
   const inkRoutes = Array.isArray(graph?.inkRouteCandidates) ? graph.inkRouteCandidates : [];

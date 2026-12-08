@@ -3874,6 +3874,76 @@ def _ink_supported_route_gaps(bgr, edges):
     return gaps
 
 
+def _ink_supported_route_detours(bgr, edges, gaps):
+    """Find a raster-supported bend replacing the unsupported start of a long straight edge."""
+    if not gaps:
+        return []
+    ink = bgr.min(axis=2) < 150
+    height, width = ink.shape
+    scale = min(height, width) / 906
+    radius = max(1, round(2 * scale))
+    short_edges, long_edges, by_id = [], [], {}
+    for edge in edges:
+        raw = edge.get('raw_geometry') or edge.get('geometry')
+        if not raw or len(raw) != 2 or edge.get('text_crossing') or edge.get('ocr_overlap', 0) > 0:
+            continue
+        a, b = np.asarray(raw, dtype=float)
+        length = math.dist(a, b)
+        by_id[edge['id']] = (a, b)
+        if edge.get('cad_reason') == 'isolated-stroke-review' and edge.get('ink_support', 0) >= .98:
+            if 25 * scale <= length <= 65 * scale:
+                short_edges.append((edge['id'], a, b))
+        if edge.get('cad_include') and edge.get('auto_joined_gap') and length >= 140 * scale:
+            long_edges.append((edge['id'], a, b))
+
+    def support(a, b):
+        samples = np.rint(np.linspace(a, b, math.ceil(math.dist(a, b)) + 1)).astype(int)
+        return sum(ink[max(0, y-radius):y+radius+1, max(0, x-radius):x+radius+1].any()
+                   for x, y in samples) / len(samples)
+
+    proposals = []
+    for gap in gaps:
+        if gap.get('kind') == 'vertical-raw-continuation':
+            continue
+        tail = by_id.get(gap['edgeIds'][1])
+        if tail is None:
+            continue
+        a, b = sorted(tail, key=lambda p: math.dist(p, gap['points'][1]))
+        direction = (b-a) / math.dist(a,b)
+        candidates = []
+        for short_id, x, y in short_edges:
+            c, d = sorted((x, y), key=lambda p: math.dist(p, b))
+            bridge = math.dist(b, c)
+            if not 22 * scale <= bridge <= 60 * scale or (c-b) @ direction < .96 * bridge:
+                continue
+            if support(b, c) < .98 or support(c, d) < .98:
+                continue
+            for line_id, x, y in long_edges:
+                if line_id in gap['edgeIds']:
+                    continue
+                lo, hi = sorted((x, y), key=lambda p: float(p @ (d-c)))
+                v = hi-lo
+                length = math.dist(lo, hi)
+                if math.dist(lo, b) > 60 * scale or v @ (d-c) < .96 * length * math.dist(c, d):
+                    continue
+                offset = float((d-lo) @ v / (length*length))
+                joint = lo + offset*v
+                if not .25 < offset < .7 or math.dist(joint, d) > 2 * scale:
+                    continue
+                if support(d, hi) < .98 or support(lo, joint) > .7:
+                    continue
+                candidates.append({
+                    'gapEdgeIds': gap['edgeIds'], 'shortEdgeId': short_id,
+                    'replacedEdgeId': line_id,
+                    'points': [p.round(2).tolist() for p in (b, c, d, hi)],
+                })
+        if len(candidates) == 1:
+            proposals.extend(candidates)
+    return [proposal for proposal in proposals if sum(
+        item['replacedEdgeId'] == proposal['replacedEdgeId'] for item in proposals
+    ) == 1]
+
+
 def _recover_blue_terminal_dimensions(bgr, edges, annotations, document_model):
     """Recover a diagonal span from a visible blue tick to the end of its ink."""
     blue, green, red = bgr.astype(np.int16).transpose(2, 0, 1)
@@ -7002,13 +7072,15 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
     _progress('EXPORT', f'Final CAD exports written in {timings_ms["total_through_final_dxf"]:.1f} ms from analysis start')
     callout_diagnostics = {}
     numbered_callouts = _read_numbered_callouts(bgr, ocr_status.get("qwen", {}), edges, callout_diagnostics)
+    ink_supported_gaps = _ink_supported_route_gaps(bgr, edges)
     graph={"schema":"cad-reconstruction-graph/1.2","status":"needs_review","analysisStatus":"complete" if processing_complete else "incomplete","complete":processing_complete,"incompleteReasons":incomplete_reasons,
            "inkRouteCandidates":ink_route_candidates,
            "checkpointing":{"enabled":True,"directory":".checkpoints","resumeBehavior":"successful OCR tiles and PIPE tiles with accepted routes are restored; failed tiles and PIPE tiles without accepted routes are retried"},
            "exportPolicy":{"processingComplete":bool(processing_complete),"partialExports":"review-only-watermarked","referenceTrace":"editable-source-contours-not-semantic-pipes","centerlineTrace":"editable-open-source-ink-polylines-not-semantic-pipes","cadDraft":"structured-review-draft-until-engineering-validation","engineeringApprovalRequired":True},
            "image":{"width":w,"height":h},
            "documentModel":document_model,
-           "inkSupportedRouteGaps":_ink_supported_route_gaps(bgr, edges),
+           "inkSupportedRouteGaps":ink_supported_gaps,
+           "inkSupportedRouteDetours":_ink_supported_route_detours(bgr, edges, ink_supported_gaps),
            "numberedCalloutCandidates":numbered_callouts,
            "numberedCalloutDiagnostics":callout_diagnostics,
            "recognitionChannels":recognition_channels,
