@@ -1048,14 +1048,25 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
         .map(route => [...route.points].sort((a, b) => a[0] - b[0]));
       const supportedGap = (left, right) => {
         const gap = right[0] - left[0];
-        return gap > 0 && gap <= 32 && guides.some(([p, q]) => p[0] <= left[0] - 4 && q[0] >= right[0] + 4);
+        return gap > 0 && gap <= 32 && guides.some(([p, q]) => {
+          if (p[0] > left[0] - 4 || q[0] < right[0] + 4) return false;
+          const guideY = x => p[1] + (x - p[0]) * (q[1] - p[1]) / (q[0] - p[0]);
+          return [left, right].every(([x, y]) => Math.abs(y - guideY(x)) <= 5);
+        }) && !isExcludedStroke({ geometry: [left, right] });
       };
+      const inkGaps = [];
       let a = start, b = end;
       for (let pass = 0; pass < collinear.length; pass++) {
         const prevA = a, prevB = b;
         for (const [left, right] of collinear) {
-          if (left[0] < a[0] && (distance2d(right, a) <= 5 ||
-              (!isBridge && supportedGap(right, a)))) a = left;
+          if (left[0] < a[0]) {
+            if (distance2d(right, a) <= 5) {
+              a = left;
+            } else if (!isBridge && supportedGap(right, a)) {
+              inkGaps.push([right, a]);
+              a = left;
+            }
+          }
           if (right[0] > b[0] && left[0] <= b[0] + 4 &&
               Math.abs(left[1] - b[1]) <= 5 && b[0] - left[0] <= 20) b = right;
         }
@@ -1067,7 +1078,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       const rightExtended = b[0] - end[0] >= box.w * .75;
       const terminalInk = !isBridge && guides.some(([p, q]) =>
         p[0] <= b[0] - box.w * .75 && distance2d(q, b) <= 5);
-      if (leftExtended && (rightExtended || terminalInk)) matches.push({ a, b, side: 1 });
+      if (leftExtended && (rightExtended || terminalInk)) matches.push({ a, b, side: 1, inkGaps });
     }
     return matches.length === 1 ? matches[0] : null;
   };
@@ -1096,6 +1107,16 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       dimensions.push({ id: safeId(dimension.id, `dimension_${dimensions.length + 1}`), a, b, text: value,
         ...(inferred && !dimension.a && !dimension.b ? { side: inferred.side } : {}),
       });
+      if (!dimension.a && !dimension.b) {
+        for (const points of inferred?.inkGaps ?? []) {
+          const id = safeId(`ink_trunk_link_${points.flat().join('_')}`, 'ink_trunk_link');
+          if (usedPipeIds.has(id)) continue;
+          usedPipeIds.add(id);
+          pipes.push({ id, points, kind: 'pipe', name: '', diameter: '', visible: true,
+            source: 'ink-supported-gap', reviewOnly: false });
+          primaryStrokeSegments.push(points);
+        }
+      }
       const sourceIds = [dimension.sourceAnnotationId];
       if (Array.isArray(dimension.additionalSourceAnnotationIds)) {
         sourceIds.push(...dimension.additionalSourceAnnotationIds);
