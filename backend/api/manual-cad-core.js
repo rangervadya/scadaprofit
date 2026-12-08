@@ -1,7 +1,8 @@
 import { controlSheet } from './control-sheet.js';
 import { createHash, randomUUID } from 'node:crypto';
+import customerSymbols from '../../frontend/src/lib/customer-cad-symbols.json' with { type: 'json' };
 
-const SYMBOL_TYPES = new Set(['valve', 'meter', 'regulator', 'consumer', 'riser', 'filter', 'coupling', 'callout', 'inspection', 'casing', 'bow_mark', 'cross_mark', 'unknown']);
+const SYMBOL_TYPES = new Set(['valve', 'meter', 'regulator', 'consumer', 'riser', 'filter', 'coupling', 'callout', 'inspection', 'casing', 'bow_mark', 'cross_mark', 'unknown', ...Object.keys(customerSymbols)]);
 const MAX_PIPES = 1200;
 const MAX_POINTS_PER_PIPE = 1200;
 const MAX_LABELS = 2000;
@@ -1235,7 +1236,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     symbols.push({
       id: safeId(raw.id, `symbol_${symbols.length + 1}`),
       type: isClassified ? rawType : automatic ? suggested : 'unknown', x, y, rotation: num(raw.rotation, 0),
-      label: isClassified && rawType === 'callout' ? text(raw.label, 80) : '', scale: 1,
+      label: isClassified && (rawType === 'callout' || Object.hasOwn(customerSymbols, rawType)) ? text(raw.label, 80) : '', scale: 1,
       ...(isClassified && rawType === 'callout' ? { leaderTarget: raw.leaderTarget } : {}),
       reviewOnly: !isClassified, reviewReason,
       confidence: Math.max(0, Math.min(1, num(automatic ? best.score : raw.confidence, 0)))
@@ -1474,6 +1475,14 @@ function sheetNote(project) {
     : project.notes;
 }
 
+function customerLegend(project, pageW, pageH) {
+  const used = new Set(project.symbols.filter(symbol => !symbol.reviewOnly).map(symbol => symbol.type));
+  const rows = Object.entries(customerSymbols).filter(([type]) => used.has(type));
+  if (!rows.length) return null;
+  const height = 7 + rows.length * 5.2;
+  return { rows, height, x: pageW - (project.page === 'landscape' ? 112 : 82), y: Math.min(pageH - 58, pageH - 27 - height) };
+}
+
 function lpgCadPageMap(project, options = {}) {
   const landscape = project.page === 'landscape';
   const a3 = project.paperSize === 'A3';
@@ -1481,10 +1490,7 @@ function lpgCadPageMap(project, options = {}) {
   const pageH = a3 ? (landscape ? 297 : 420) : (landscape ? 210 : 297);
   const groups = Array.isArray(project.riserGroups) ? project.riserGroups.filter(group => group.apartments?.length) : [];
   const maxRows = groups.reduce((max, group) => Math.max(max, group.apartments.length), 0);
-  // Match the supplied engineering sheet: riser columns occupy the lower-left
-  // block while the legend and signatures remain in the lower-right block.
-  const legendY = pageH - 58;
-  const legendX = pageW - (landscape ? 112 : 82);
+  const legend = customerLegend(project, pageW, pageH);
   const riserHeight = Math.max(68, maxRows * 8 + 24);
   const riserWidth = Math.min(pageW - 20, pageW * 0.54);
   const riserLayout = groups.length ? {
@@ -1495,7 +1501,7 @@ function lpgCadPageMap(project, options = {}) {
     x: landscape ? 12 : 10,
     y: 38,
     w: pageW - (landscape ? 24 : 20),
-    h: Math.max(30, (riserLayout ? riserLayout.y - 8 : pageH - 68) - 38)
+    h: Math.max(30, Math.min(riserLayout ? riserLayout.y - 8 : pageH - 68, legend ? legend.y - 8 : Infinity) - 38)
   };
   const bounds = collectBounds(project, options);
   const bw = Math.max(1, bounds.maxX - bounds.minX);
@@ -1504,7 +1510,7 @@ function lpgCadPageMap(project, options = {}) {
   const ox = area.x + (area.w - bw * scale) / 2 - bounds.minX * scale;
   const oy = area.y + (area.h - bh * scale) / 2 - bounds.minY * scale;
   return {
-    pageW, pageH, area, riserLayout, scale,
+    pageW, pageH, area, riserLayout, legend, scale,
     map: ([x, y]) => [ox + x * scale, oy + y * scale]
   };
 }
@@ -1520,11 +1526,28 @@ function calloutLeader(symbol, center, target, size) {
   return [[center[0] + dx / ratio, center[1] + dy / ratio], target];
 }
 
+function customerSymbolMarkup(art, size, label) {
+  const paths = (art.paths || []).map(points => (
+    `<polyline points="${points.map(point => point.map(value => fmt(value * size)).join(',')).join(' ')}" fill="none"/>`
+  )).join('');
+  const circles = (art.circles || []).map(([x, y, r, solid]) => (
+    `<circle cx="${fmt(x * size)}" cy="${fmt(y * size)}" r="${fmt(r * size)}" fill="${solid ? '#111' : 'none'}"/>`
+  )).join('');
+  const caption = art.caption || (label && art.labelPosition && {
+    text: label, x: art.labelPosition[0], y: art.labelPosition[1], size: art.labelPosition[2]
+  });
+  const captionMarkup = caption
+    ? `<text x="${fmt(caption.x * size)}" y="${fmt(caption.y * size)}" font-size="${fmt(caption.size * size)}" text-anchor="middle" fill="#111" stroke="none">${esc(caption.text)}</text>`
+    : '';
+  return `<g stroke="#111" stroke-width="0.18" stroke-linecap="round" stroke-linejoin="round">${paths}${circles}${captionMarkup}</g>`;
+}
+
 function symbolMarkup(symbol, map) {
   const [x, y] = map([symbol.x, symbol.y]);
   const s = Math.max(1.8, Math.min(4.5, 2.4 * symbol.scale));
   const common = `fill="white" stroke="#111" stroke-width="0.18" stroke-linejoin="round" stroke-linecap="round"`;
-  let body = '';
+  const artwork = Object.hasOwn(customerSymbols, symbol.type) ? customerSymbols[symbol.type] : null;
+  let body = artwork ? customerSymbolMarkup(artwork, s, symbol.label) : '';
   if (symbol.type === 'inspection' || symbol.type === 'casing') {
     body = `<circle r="${s}" fill="none" stroke="#111" stroke-width="0.18"/>`;
     if (symbol.type === 'casing') body += `<circle r="${s * .55}" fill="none" stroke="#111" stroke-width="0.18"/>`;
@@ -1544,7 +1567,7 @@ function symbolMarkup(symbol, map) {
   const leaderMarkup = leader
     ? `<path d="M ${leader[0].map(fmt).join(' ')} L ${leader[1].map(fmt).join(' ')}" fill="none" stroke="#111" stroke-width="0.2"/>`
     : '';
-  return `${leaderMarkup}<g id="${esc(symbol.id || `symbol-${Math.round(symbol.x)}-${Math.round(symbol.y)}`)}" data-symbol-type="${esc(symbol.type)}" transform="translate(${fmt(x)} ${fmt(y)}) rotate(${fmt(symbol.rotation)})">${body}${symbol.label && symbol.type !== 'callout' ? `<text x="0" y="${fmt(s * 2.7)}" text-anchor="middle" font-size="2.1" fill="#111" stroke="none">${esc(symbol.label)}</text>` : ''}</g>`;
+  return `${leaderMarkup}<g id="${esc(symbol.id || `symbol-${Math.round(symbol.x)}-${Math.round(symbol.y)}`)}" data-symbol-type="${esc(symbol.type)}" transform="translate(${fmt(x)} ${fmt(y)}) rotate(${fmt(symbol.rotation)})">${body}${symbol.label && symbol.type !== 'callout' && !artwork?.labelPosition ? `<text x="0" y="${fmt(s * 2.7)}" text-anchor="middle" font-size="2.1" fill="#111" stroke="none">${esc(symbol.label)}</text>` : ''}</g>`;
 }
 
 export function renderManualCadSvg(rawProject, { includeReview = false } = {}) {
@@ -1628,7 +1651,7 @@ function sheetDimension(dim, map) {
 }
 
 function renderLpgCadR1Svg(project, { includeReview = false } = {}) {
-  const { pageW, pageH, area, riserLayout, map, scale } = lpgCadPageMap(project, { includeReview });
+  const { pageW, pageH, area, riserLayout, legend, map, scale } = lpgCadPageMap(project, { includeReview });
   const parts = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${pageW}mm" height="${pageH}mm" viewBox="0 0 ${pageW} ${pageH}">`,
     `<title>${esc(project.title || 'Схема газоснабжения')}</title>`,
@@ -1721,8 +1744,8 @@ function renderLpgCadR1Svg(project, { includeReview = false } = {}) {
   }
 
   const legendX = pageW - (project.page === 'landscape' ? 112 : 82);
-  const legendY = pageH - 58;
-  parts.push(`<g id="LEGEND" font-family="Arial,sans-serif" fill="#111" stroke="#111" stroke-width="0.2"><rect x="${fmt(legendX)}" y="${fmt(legendY)}" width="${fmt(pageW - legendX - 6)}" height="31" fill="none"/>`);
+  const legendY = legend?.y ?? pageH - 58;
+  parts.push(`<g id="LEGEND" font-family="Arial,sans-serif" fill="#111" stroke="#111" stroke-width="0.2"><rect x="${fmt(legendX)}" y="${fmt(legendY)}" width="${fmt(pageW - legendX - 6)}" height="${fmt(legend?.height ?? 31)}" fill="none"/>`);
   parts.push(`<text x="${fmt(legendX + 2)}" y="${fmt(legendY + 4)}" font-size="2.1" font-weight="700" stroke="none">УСЛОВНЫЕ ОБОЗНАЧЕНИЯ</text>`);
   const legendRows = [
     ['line', 'расположение контролируемого участка'],
@@ -1730,7 +1753,15 @@ function renderLpgCadR1Svg(project, { includeReview = false } = {}) {
     ['junction', 'узел соединения трубопровода'],
     ['casing', 'определение наличия на контакте «труба-футляр»']
   ];
-  legendRows.forEach(([kind, label], index) => {
+  if (legend) {
+    legend.rows.forEach(([type, art], index) => {
+      const y = legendY + 8.5 + index * 5.2;
+      const x = legendX + 4.5;
+      const sample = type === 'vik' ? '1' : '';
+      parts.push(`<g transform="translate(${fmt(x)} ${fmt(y)})"><path d="M-2 0 H2"/>${customerSymbolMarkup(art, 1.25, sample)}</g>`);
+      parts.push(`<text x="${fmt(legendX + 10)}" y="${fmt(y + .65)}" font-size="1.85" stroke="none">${esc(art.label)}</text>`);
+    });
+  } else legendRows.forEach(([kind, label], index) => {
     const y = legendY + 8 + index * 5.1;
     if (kind === 'line') parts.push(`<path d="M ${fmt(legendX + 2)} ${fmt(y)} h 7"/>`);
     if (kind === 'number') parts.push(`<rect x="${fmt(legendX + 3)}" y="${fmt(y - 2)}" width="5" height="3.5" fill="#fff"/><text x="${fmt(legendX + 5.5)}" y="${fmt(y + 0.5)}" text-anchor="middle" font-size="2" stroke="none">1</text>`);
@@ -1793,8 +1824,7 @@ function addDxfCircle(out, layer, p, radius) {
   out.push('0','CIRCLE','8',layer,'10',dxfNumber(p[0]),'20',dxfNumber(p[1]),'30','0','40',dxfNumber(radius));
 }
 
-function drawDxfSymbol(out, symbol, center, target) {
-  const size = Math.max(1.8, Math.min(4.5, 2.4 * symbol.scale));
+function drawDxfSymbol(out, symbol, center, target, layer = 'SYMBOLS', size = Math.max(1.8, Math.min(4.5, 2.4 * symbol.scale))) {
   const flipY = ([x, y]) => [x, -y];
   const leader = calloutLeader(symbol, flipY(center), target && flipY(target), size);
   if (leader) addDxfLine(out, 'SYMBOLS', ...leader.map(flipY));
@@ -1802,11 +1832,27 @@ function drawDxfSymbol(out, symbol, center, target) {
   const cos = Math.cos(radians), sin = Math.sin(radians);
   const point = ([x, y]) => [center[0] + size * (x*cos - y*sin), center[1] - size * (x*sin + y*cos)];
   const path = points => {
-    for (let i = 1; i < points.length; i++) addDxfLine(out, 'SYMBOLS', point(points[i-1]), point(points[i]));
+    for (let i = 1; i < points.length; i++) addDxfLine(out, layer, point(points[i-1]), point(points[i]));
   };
   const circle = r => addDxfCircle(out, 'SYMBOLS', center, r * size);
   const box = w => path([[-w,-1],[w,-1],[w,1],[-w,1],[-w,-1]]);
-  switch (symbol.type) {
+  const artwork = Object.hasOwn(customerSymbols, symbol.type) ? customerSymbols[symbol.type] : null;
+  if (artwork) {
+    for (const points of artwork.paths || []) path(points);
+    for (const [x, y, radius, solid] of artwork.circles || []) {
+      if (solid) {
+        const [cx, cy] = point([x, y]);
+        const r = radius * size;
+        out.push('0','SOLID','8',layer,'10',fmt(cx-r),'20',fmt(cy),'11',fmt(cx),'21',fmt(cy+r),
+          '12',fmt(cx),'22',fmt(cy-r),'13',fmt(cx+r),'23',fmt(cy));
+      } else addDxfCircle(out, layer, point([x, y]), radius * size);
+    }
+    const position = artwork.labelPosition;
+    const caption = artwork.caption || (position && symbol.label && {
+      text: symbol.label, x: position[0], y: position[1], size: position[2]
+    });
+    if (caption) addDxfText(out, layer, caption.text, point([caption.x, caption.y]), size * caption.size, 'middle', symbol.rotation);
+  } else switch (symbol.type) {
     case 'bow_mark': path([[-1,-.7],[1,.7],[1,-.7],[-1,.7],[-1,-.7]]); break;
     case 'cross_mark': path([[-.6,-1],[.6,1]]); path([[.6,-1],[-.6,1]]); break;
     case 'coupling': path([[-.65,-.42],[.65,-.42],[.65,.42],[-.65,.42],[-.65,-.42]]); break;
@@ -1827,7 +1873,7 @@ function drawDxfSymbol(out, symbol, center, target) {
     case 'riser': path([[0,1.8],[0,-1.8]]); path([[-1,-1.8],[1,-1.8]]); break;
     case 'callout': box(1.45); break;
   }
-  if (symbol.label) {
+  if (symbol.label && !artwork?.labelPosition) {
     const offset = symbol.type === 'callout' ? .43 : 2.7;
     addDxfText(out, 'TEXT', symbol.label, point([0,offset]), size, 'middle', symbol.rotation);
   }
@@ -1886,7 +1932,7 @@ export function renderManualCadDxf(rawProject) {
 }
 
 function renderLpgCadR1Dxf(project) {
-  const { pageW, pageH, map, area, riserLayout, scale } = lpgCadPageMap(project);
+  const { pageW, pageH, map, area, riserLayout, legend, scale } = lpgCadPageMap(project);
   const toDxf = p => { const mapped = map(p); return [mapped[0], pageH - mapped[1]]; };
   const out = ['0','SECTION','2','HEADER','9','$ACADVER','1','AC1015','9','$INSUNITS','70','4','9','$DWGCODEPAGE','3','ANSI_1251','0','ENDSEC','0','SECTION','2','TABLES','0','TABLE','2','LAYER','70','12'];
   const weights = { PIPE_MAIN: 20, BRANCH: 18, RISERS: 25, SYMBOLS: 18, DIMENSIONS: 13 };
@@ -1952,20 +1998,33 @@ function renderLpgCadR1Dxf(project) {
   addTextAtPage('HEADER', 'СХЕМА', [pageW/2,23], 3.0);
   addTextAtPage('HEADER', project.schemeSubtitle, [pageW/2,28], 2.4);
   addTextAtPage('HEADER', `по адресу: ${[project.siteAddress, project.entrance ? `подъезд ${project.entrance}` : ''].filter(Boolean).join(', ') || 'адрес не указан'}`, [pageW/2,34], 2.2);
-  const lx=pageW-(project.page==='landscape'?112:82), ly=pageH-58;
-  addPolyline('LEGEND',[[lx,ly],[pageW-6,ly],[pageW-6,ly+31],[lx,ly+31]],true);
+  const lx = pageW - (project.page === 'landscape' ? 112 : 82);
+  const ly = legend?.y ?? pageH - 58;
+  const legendBottom = ly + (legend?.height ?? 31);
+  addPolyline('LEGEND', [[lx,ly],[pageW-6,ly],[pageW-6,legendBottom],[lx,legendBottom]], true);
   addTextAtPage('LEGEND','УСЛОВНЫЕ ОБОЗНАЧЕНИЯ',[lx+2,ly+4],1.8);
-  const legendLabels=['расположение контролируемого участка','номер контролируемого участка','узел соединения трубопровода','определение наличия на контакте «труба-футляр»'];
-  legendLabels.forEach((label,i)=>addTextAtPage('LEGEND',label,[lx+11,ly+8+i*5.1],1.6));
-  addDxfLine(out,'LEGEND',[lx+2,pageH-(ly+8)],[lx+9,pageH-(ly+8)]);
-  const legendYNumber = ly + 13.1;
-  const numberBox = [[lx+3,legendYNumber-2],[lx+8,legendYNumber-2],[lx+8,legendYNumber+1.5],[lx+3,legendYNumber+1.5]];
-  numberBox.forEach((point,index)=>addDxfLine(out,'LEGEND',toDxf(point),toDxf(numberBox[(index+1)%numberBox.length])));
-  const junctionPoint = toDxf([lx+5.5,ly+18.2]);
-  addDxfCircle(out,'LEGEND',junctionPoint,0.8);
-  const casingPoint = toDxf([lx+5.5,ly+23.3]);
-  addDxfCircle(out,'LEGEND',casingPoint,1.5);
-  addDxfCircle(out,'LEGEND',casingPoint,0.7);
+  if (legend) {
+    legend.rows.forEach(([type, art], index) => {
+      const y = ly + 8.5 + index * 5.2;
+      const x = lx + 4.5;
+      const sample = type === 'vik' ? '1' : '';
+      addDxfLine(out, 'LEGEND', [x - 2, pageH - y], [x + 2, pageH - y]);
+      drawDxfSymbol(out, { type, label: sample, rotation: 0 }, [x, pageH - y], null, 'LEGEND', 1.25);
+      addTextAtPage('LEGEND', art.label, [lx + 10, y + .65], 1.6);
+    });
+  } else {
+    const legendLabels=['расположение контролируемого участка','номер контролируемого участка','узел соединения трубопровода','определение наличия на контакте «труба-футляр»'];
+    legendLabels.forEach((label,i)=>addTextAtPage('LEGEND',label,[lx+11,ly+8+i*5.1],1.6));
+    addDxfLine(out,'LEGEND',[lx+2,pageH-(ly+8)],[lx+9,pageH-(ly+8)]);
+    const legendYNumber = ly + 13.1;
+    const numberBox = [[lx+3,legendYNumber-2],[lx+8,legendYNumber-2],[lx+8,legendYNumber+1.5],[lx+3,legendYNumber+1.5]];
+    numberBox.forEach((point,index)=>addDxfLine(out,'LEGEND',toDxf(point),toDxf(numberBox[(index+1)%numberBox.length])));
+    const junctionPoint = toDxf([lx+5.5,ly+18.2]);
+    addDxfCircle(out,'LEGEND',junctionPoint,0.8);
+    const casingPoint = toDxf([lx+5.5,ly+23.3]);
+    addDxfCircle(out,'LEGEND',casingPoint,1.5);
+    addDxfCircle(out,'LEGEND',casingPoint,0.7);
+  }
   addTextAtPage('SIGNATURES',`Схему составил: ${project.schemeAuthor || project.preparedBy || '________________'}`,[lx,pageH-19],2.0);
   addTextAtPage('SIGNATURES',`Схему начертил: ${project.schemeChecker || '________________'}`,[lx,pageH-14],2.0);
   addTextAtPage('SIGNATURES','Лист 1 / 1',[pageW-6,pageH-10],2.0);

@@ -1,3 +1,5 @@
+import type customerCadSymbols from './customer-cad-symbols.json';
+
 export type ServiceState = 'checking' | 'ok' | 'error' | 'not-configured' | 'unknown';
 
 export type HealthResponse = {
@@ -204,7 +206,7 @@ export type ManualCadPipe = {
 
 export type ManualCadSymbol = {
   id: string;
-  type: 'valve' | 'meter' | 'regulator' | 'consumer' | 'riser' | 'filter' | 'coupling' | 'cross_mark' | 'bow_mark' | 'callout' | 'inspection' | 'casing' | 'unknown';
+  type: 'valve' | 'meter' | 'regulator' | 'consumer' | 'riser' | 'filter' | 'coupling' | 'cross_mark' | 'bow_mark' | 'callout' | 'inspection' | 'casing' | 'unknown' | keyof typeof customerCadSymbols;
   x: number;
   y: number;
   rotation?: number;

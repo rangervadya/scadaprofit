@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Icon } from '../components/ui/Icon';
 import { Badge, Button, Card, Field, Loading, Spinner, useToast } from '../components/ui';
 import { cadApi, ApiError } from '../lib/api';
+import customerCadSymbols from '../lib/customer-cad-symbols.json';
 import type {
   ManualCadDimension,
   ManualCadJunction,
@@ -14,8 +15,13 @@ import type {
 type Tool = 'select' | 'pan' | 'pipe' | 'node' | 'label' | 'symbol' | 'dimension';
 type Selection = { type: 'pipe' | 'symbol' | 'label' | 'dimension' | 'junction'; id: string } | null;
 
-const SYMBOLS: Array<{ type: ManualCadSymbol['type']; label: string }> = [
-  { type: 'valve', label: 'Кран' },
+const CUSTOMER_SYMBOLS = Object.entries(customerCadSymbols).map(([type, artwork]) => ({
+  type: type as keyof typeof customerCadSymbols,
+  label: artwork.label,
+}));
+
+const LEGACY_SYMBOLS: Array<{ type: ManualCadSymbol['type']; label: string }> = [
+  { type: 'valve', label: 'Кран (прежний знак)' },
   { type: 'meter', label: 'Счётчик' },
   { type: 'regulator', label: 'Регулятор' },
   { type: 'consumer', label: 'Потребитель' },
@@ -23,12 +29,27 @@ const SYMBOLS: Array<{ type: ManualCadSymbol['type']; label: string }> = [
   { type: 'filter', label: 'Фильтр' },
   { type: 'cross_mark', label: 'Поперечная отметка' },
   { type: 'bow_mark', label: 'Встречные треугольники' },
-  { type: 'coupling', label: 'Муфта' },
+  { type: 'coupling', label: 'Муфта (прежний знак)' },
   { type: 'inspection', label: 'Контролируемый участок' },
   { type: 'casing', label: 'Контакт труба-футляр' },
   { type: 'callout', label: 'Выноска' },
   { type: 'unknown', label: 'Прочее' },
 ];
+
+function SymbolOptions({ allowUnknown = false }: { allowUnknown?: boolean }) {
+  return (
+    <>
+      <optgroup label="Легенда заказчика">
+        {CUSTOMER_SYMBOLS.map(({ type, label }) => <option key={type} value={type}>{label}</option>)}
+      </optgroup>
+      <optgroup label="Прежние обозначения">
+        {LEGACY_SYMBOLS.filter(({ type }) => allowUnknown || type !== 'unknown').map(({ type, label }) => (
+          <option key={type} value={type}>{label}</option>
+        ))}
+      </optgroup>
+    </>
+  );
+}
 
 const TOOLS: Array<{ id: Tool; label: string; icon: string }> = [
   { id: 'select', label: 'Выбор', icon: 'list' },
@@ -39,6 +60,16 @@ const TOOLS: Array<{ id: Tool; label: string; icon: string }> = [
   { id: 'symbol', label: 'Символ', icon: 'sparkles' },
   { id: 'dimension', label: 'Размер', icon: 'settings' },
 ];
+
+type CustomerSymbolArtwork = {
+  label: string;
+  paths?: number[][][];
+  circles?: (number | boolean)[][];
+  caption?: { text: string; x: number; y: number; size: number };
+  labelPosition?: number[];
+};
+
+const customerArtwork: Partial<Record<ManualCadSymbol['type'], CustomerSymbolArtwork>> = customerCadSymbols;
 
 const uid = () => `m-${Math.random().toString(36).slice(2, 10)}`;
 const round = (value: number) => Math.round(value * 10) / 10;
@@ -60,6 +91,11 @@ function SymbolShape({
     fill: 'none',
     vectorEffect: 'non-scaling-stroke' as const,
   };
+  const artwork = customerArtwork[symbol.type];
+  const position = artwork?.labelPosition;
+  const caption = artwork?.caption || (position && symbol.label
+    ? { text: symbol.label, x: position[0], y: position[1], size: position[2] }
+    : null);
   return (
     <g
       transform={`translate(${symbol.x} ${symbol.y}) rotate(${rotation}) scale(${scale})`}
@@ -67,7 +103,21 @@ function SymbolShape({
       style={{ cursor: 'pointer' }}
     >
       <circle r="15" fill="transparent" />
-      {symbol.type === 'valve' ? (
+      {artwork ? (
+        <g transform="scale(9)">
+          {(artwork.paths || []).map((points, index) => (
+            <polyline key={index} {...common} points={points.map((point) => point.join(',')).join(' ')} />
+          ))}
+          {(artwork.circles || []).map(([x, y, radius, solid], index) => (
+            <circle key={index} {...common} cx={Number(x)} cy={Number(y)} r={Number(radius)} fill={solid ? common.stroke : 'none'} />
+          ))}
+          {caption && (
+            <text x={caption.x} y={caption.y} fontSize={caption.size} textAnchor="middle" fill={common.stroke}>
+              {caption.text}
+            </text>
+          )}
+        </g>
+      ) : symbol.type === 'valve' ? (
         <g {...common}>
           <path d="M-11 -7 L0 0 L-11 7 Z" />
           <path d="M11 -7 L0 0 L11 7 Z" />
@@ -117,7 +167,7 @@ function SymbolShape({
           <circle r="10" />
         </g>
       )}
-      {symbol.label ? (
+      {symbol.label && !position ? (
         <text x="14" y="4" fontSize="10" fill="#0f172a" fontFamily="Inter, system-ui, sans-serif">
           {symbol.label}
         </text>
@@ -137,7 +187,7 @@ export function CadEditorPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [tool, setTool] = useState<Tool>('select');
-  const [symbolType, setSymbolType] = useState<ManualCadSymbol['type']>('valve');
+  const [symbolType, setSymbolType] = useState<ManualCadSymbol['type']>('legend_valve');
   const [selection, setSelection] = useState<Selection>(null);
   const [draft, setDraft] = useState<number[][]>([]);
   const [zoom, setZoom] = useState(1);
@@ -753,19 +803,15 @@ export function CadEditorPage() {
           ) : null}
 
           {tool === 'symbol' ? (
-            <div className="row row--wrap">
-              {SYMBOLS.map((symbol) => (
-                <button
-                  key={symbol.type}
-                  type="button"
-                  className="cad-tool"
-                  aria-pressed={symbolType === symbol.type}
-                  onClick={() => setSymbolType(symbol.type)}
-                >
-                  {symbol.label}
-                </button>
-              ))}
-            </div>
+            <Field label="Условное обозначение">
+              <select
+                className="select select--sm"
+                value={symbolType}
+                onChange={(event) => setSymbolType(event.target.value as ManualCadSymbol['type'])}
+              >
+                <SymbolOptions />
+              </select>
+            </Field>
           ) : null}
 
           <div className="cad-canvas-wrap">
@@ -1047,11 +1093,7 @@ export function CadEditorPage() {
                     }))
                   }
                 >
-                  {SYMBOLS.map((symbol) => (
-                    <option key={symbol.type} value={symbol.type}>
-                      {symbol.label}
-                    </option>
-                  ))}
+                  <SymbolOptions allowUnknown />
                 </select>
               </Field>
               {selectedSymbol.reviewOnly && selectedSymbol.type !== 'unknown' && (

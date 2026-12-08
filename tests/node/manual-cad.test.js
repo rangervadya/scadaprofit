@@ -604,3 +604,34 @@ test('restores a raster-confirmed vertical gap as one pipe before binding its di
   assert.equal(cad.pipes.some(p => p.id === 'E15'), false);
   assert.match(renderManualCadDxf(cad).toString(), /DN 25/);
 });
+
+test('customer symbols round trip and only confirmed symbols enter clean exports and the sheet legend', () => {
+  const base = createManualCadProject();
+  const project = normalizeManualCadProject({
+    ...base, drawingStyle: 'lpgcad-r1',
+    symbols: [
+      { id: 'flange-a', type: 'flanged_joint', x: 100, y: 120, rotation: 315 },
+      { id: 'vic-a', type: 'vik', x: 160, y: 140, label: '47' },
+      { id: 'thread-review', type: 'threaded_joint', x: 210, y: 180, reviewOnly: true },
+      { id: 'old-coupling', type: 'coupling', x: 280, y: 200 }
+    ]
+  }, base);
+
+  assert.deepEqual(project.symbols.map(symbol => symbol.type), ['flanged_joint', 'vik', 'threaded_joint', 'coupling']);
+  const clean = renderManualCadSvg(project);
+  assert.match(clean, /id="flange-a" data-symbol-type="flanged_joint".*rotate\(315\)/);
+  assert.match(clean, /Фланцевое соединение/);
+  assert.match(clean, />47<\/text>/);
+  assert.match(clean, /id="old-coupling"/);
+  assert.doesNotMatch(clean, /thread-review|Резьбовое соединение/);
+  assert.match(renderManualCadSvg(project, { includeReview: true }), /id="thread-review"/);
+
+  const dxf = renderManualCadDxf(project);
+  assert.match(dxf, /0\nLINE\n8\nSYMBOLS\n/);
+  assert.match(dxf, /0\nTEXT\n8\nSYMBOLS\n[\s\S]*?\n1\n47\n/);
+  const flange = 'Фланцевое соединение';
+  const thread = 'Резьбовое соединение';
+  const escapeCyrillic = value => value.replace(/[А-Яа-я]/g, c => '\\U+' + c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0'));
+  assert.ok(dxf.includes(escapeCyrillic(flange)));
+  assert.ok(!dxf.includes(escapeCyrillic(thread)));
+});
