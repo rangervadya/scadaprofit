@@ -4412,6 +4412,142 @@ def _recover_long_trunk_lengths(bgr, routes, annotations, document_model, qwen_s
     _progress('OCR', f'Long trunk dimensions: candidates={len(boxes)}, attempts={attempts}, confirmed={accepted}')
 
 
+def _diagonal_ink_length_crops(gray, routes):
+    """Locate four-digit labels beside a long diagonal with independent ink support."""
+    scale = min(gray.size) / 1305
+    strokes = []
+    for route in routes:
+        pts = route.get('points', [])
+        if len(pts) != 2 or (route.get('ink_support') or 0) < .98 or route.get('branch_candidate') is True:
+            continue
+        a, b = map(np.array, sorted(pts))
+        dx, dy = b-a
+        length = math.hypot(dx, dy)
+        if length >= 58*scale and dx*.45 <= abs(dy) <= dx*1.8:
+            strokes.append((a, b, length))
+    claimed = set()
+    for origin, end, length in sorted(strokes, key=lambda s: -s[2]):
+        if length < 200*scale:
+            break
+        direction = (end-origin)/length
+        normal = np.array([-direction[1], direction[0]])
+        aligned = [
+            (float((a-origin)@direction), float((b-origin)@direction))
+            for a, b, _ in strokes
+            if max(abs((a-origin)@normal), abs((b-origin)@normal)) <= 4*scale
+        ]
+        aligned.sort()
+        continuations = [span for span in aligned if span[0] > length + 4*scale]
+        if len(continuations) != 2:
+            continue
+        first, second = continuations
+        if first[0]-length > 22*scale or second[0] > first[1]:
+            continue
+        span = int(math.ceil(max(first[1], second[1])))
+        strip_origin = origin - normal * (40*scale)
+        a, c = direction
+        b, d = normal
+        x, y = strip_origin
+        strip = gray.transform((span, max(1, round(33*scale))), Image.Transform.AFFINE,
+            (a, b, x, c, d, y), Image.Resampling.BICUBIC, fillcolor=255)
+        _, _, stats, _ = cv2.connectedComponentsWithStats(
+            (np.asarray(strip) < 175).astype(np.uint8), connectivity=8)
+        glyphs = sorted((int(x), int(y), int(w), int(h)) for x,y,w,h,area in stats[1:]
+                        if 11*scale <= h <= 23*scale and 4*scale <= w <= 24*scale
+                        and y+h/2 <= strip.height*.75 and area >= .1*w*h)
+        groups = []
+        for glyph in glyphs:
+            if not groups or glyph[0] > groups[-1][-1][0]+groups[-1][-1][2]+14*scale:
+                groups.append([])
+            groups[-1].append(glyph)
+        for group in groups:
+            if len(group) != 4:
+                continue
+            left = max(0, round(group[0][0]-5*scale))
+            right = min(strip.width, round(group[-1][0]+group[-1][2]+5*scale))
+            top = max(0, round(min(g[1] for g in group)-4*scale))
+            bottom = min(strip.height, round(max(g[1]+g[3] for g in group)+4*scale))
+            corners = [strip_origin + direction*u + normal*v for u,v in
+                       ((left,top),(right,top),(left,bottom),(right,bottom))]
+            x0,y0 = np.floor(np.min(corners, axis=0)).astype(int)
+            x1,y1 = np.ceil(np.max(corners, axis=0)).astype(int)
+            if x0 < 0 or y0 < 0 or x1 > gray.width or y1 > gray.height:
+                continue
+            box = dict(zip(('x','y','w','h'), map(int,(x0,y0,x1-x0,y1-y0))))
+            key = (box['x'],box['y'])
+            if key in claimed:
+                continue
+            claimed.add(key)
+            split = (group[1][0]+group[1][2]+group[2][0])//2-left
+            yield box, strip.crop((left,top,right,bottom)), split
+
+
+def _recover_diagonal_ink_lengths(bgr, routes, annotations, document_model, qwen_status):
+    if not qwen_status.get('available'):
+        return
+    gray = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
+    crops = list(_diagonal_ink_length_crops(gray, routes))
+    dimensions = document_model.setdefault('dimensions', [])
+    labels = document_model.setdefault('labels', [])
+    existing = [item['bbox'] for item in annotations if item.get('bbox') and
+                (item.get('note_row') or re.fullmatch(r'\d{3,5}', str(item.get('text') or '').strip()))]
+    existing.extend(item['bbox'] for item in dimensions if item.get('kind') == 'length' and item.get('bbox'))
+    existing.extend(block['bbox'] for block in (qwen_status.get('block_diagnostics') or [])
+                    if block.get('bbox') and block.get('strategy') == 'numbered-left-margin-row-crops')
+    prompt = ('Transcribe every visible handwritten digit from left to right. '
+              'Treat the result as text and preserve leading and trailing zeros. '
+              'Return JSON with field "text" containing only the digits. '
+              'If unclear, return an empty string. Do not guess.')
+    url = os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat')
+    model = qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct')
+    attempts = accepted = calls = 0
+
+    def read(crop):
+        nonlocal calls
+        if calls >= 10 or not _analysis_has_qwen_budget(15, 0, 10):
+            return ''
+        crop = ImageOps.expand(crop, border=10, fill=255).convert('RGB')
+        crop = crop.resize((crop.width*4, crop.height*4), Image.Resampling.BICUBIC)
+        calls += 1
+        try:
+            result, _, _ = _qwen_call(crop, prompt, url=url, model=model,
+                                     timeout=15, max_edge=640, num_predict=96)
+        except (OSError, ValueError, RuntimeError):
+            return ''
+        return str(result.get('text') or '').strip()
+
+    for box, crop, split in crops:
+        if any(_boxes_overlap(box, other) >= .35 for other in existing):
+            continue
+        if attempts >= 3 or not _analysis_has_qwen_budget(30, 0, 20):
+            break
+        attempts += 1
+        primary, alternate = read(crop), read(ImageOps.autocontrast(crop))
+        valid = {value for value in (primary, alternate) if re.fullmatch(r'[1-9][0-9]{3}', value)}
+        if len(valid) != 1:
+            continue
+        value = next(iter(valid))
+        if primary != alternate:
+            left = read(crop.crop((0,0,split,crop.height)))
+            right = read(crop.crop((split,0,crop.width,crop.height)))
+            if len(left) != 2 or len(right) != 2 or left+right != value:
+                continue
+        source = 'qwen-diagonal-ink-length'
+        suffix = f"{box['x']}_{box['y']}"
+        annotation_id, dimension_id = f'A_diagonal_ink_{suffix}', f'D_diagonal_ink_{suffix}'
+        annotations.append({'id': annotation_id, 'text': value, 'bbox': box, 'source': source,
+                            'verified': True, 'ocr_agreed': True, 'include': False, 'confidence': 70.0})
+        labels.append({'id': annotation_id, 'text': value, 'bbox': box, 'source': source,
+                       'state': 'review', 'role': 'dimension_value', 'targetId': dimension_id,
+                       'ocrAgreed': True, 'confidence': .7})
+        dimensions.append({'id': dimension_id, 'kind': 'length', 'state': 'review', 'bbox': box,
+                           'value': int(value), 'rawText': value, 'text': value, 'targetId': None,
+                           'sourceAnnotationId': annotation_id, 'source': source, 'confidence': .7})
+        existing.append(box)
+        accepted += 1
+    _progress('OCR', f'Diagonal ink dimensions: candidates={len(crops)}, attempts={attempts}, confirmed={accepted}')
+
+
 def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Find long straight blue and neutral ink strokes without changing topology."""
     blue, green, red = cv2.split(bgr.astype(np.int16))
@@ -6713,6 +6849,7 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
         if block.get('strategy') == 'numbered-left-margin-row-crops' and block.get('bbox')
     ])
     _recover_long_trunk_lengths(bgr, ink_route_candidates, annotations, document_model, qwen_status)
+    _recover_diagonal_ink_lengths(bgr, ink_route_candidates, annotations, document_model, qwen_status)
     drawing_template = build_drawing_template(reference_path=template_path)
     clean_layout, clean_layout_diagnostics = build_clean_layout(
         document_model, template=drawing_template, review_only=not processing_complete
