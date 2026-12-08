@@ -3944,6 +3944,168 @@ def _ink_supported_route_detours(bgr, edges, gaps):
     ) == 1]
 
 
+def _ink_supported_detour_dimension_spans(bgr, edges, gaps, detours):
+    """Propose dimension endpoints at transverse marks on a recovered bend."""
+    if not detours:
+        return []
+    height, width = bgr.shape[:2]
+    scale = min(height, width) / 906
+    solid = bgr.min(axis=2) < 150
+    ink = solid.copy()
+    ink[1:, :] |= solid[:-1, :]
+    ink[:-1, :] |= solid[1:, :]
+    ink[:, 1:] |= solid[:, :-1]
+    ink[:, :-1] |= solid[:, 1:]
+    by_pair = {tuple(gap['edgeIds']): gap for gap in gaps}
+    angles = np.radians(np.arange(40, 141, 5))
+    distances = np.arange(4, 13) * scale
+    fragments = []
+    for edge in edges:
+        if (edge.get('cad_reason') != 'isolated-stroke-review' or edge.get('ink_support', 0) < .9
+                or edge.get('text_crossing') or edge.get('ocr_overlap', 0) > 0):
+            continue
+        raw = edge.get('raw_geometry') or edge.get('geometry')
+        if raw and len(raw) == 2 and 8*scale <= math.dist(*raw) <= 30*scale:
+            fragments.append(np.asarray(raw, dtype=float))
+
+    def hits(start, end):
+        direction = end-start
+        length = math.hypot(*direction)
+        if length < 1:
+            return []
+        direction /= length
+        normal = np.array([-direction[1], direction[0]])
+        offsets = (np.cos(angles)[:, None]*direction + np.sin(angles)[:, None]*normal)
+        arms = offsets[:, None, :] * distances[None, :, None]
+        out = []
+        for t in np.arange(0, length+scale*.25, scale):
+            center = start + t*direction
+            probes = center + np.arange(-4, 5)[:, None]*normal*scale
+            coords = np.rint(
+                probes[:, None, None, None, :] + np.array([-1, 1])[None, None, :, None, None] *
+                arms[None, :, None, :, :]
+            ).astype(int)
+            xs, ys = coords[..., 0], coords[..., 1]
+            inside = (xs >= 0) & (xs < width) & (ys >= 0) & (ys < height)
+            sampled = ink[ys.clip(0, height-1), xs.clip(0, width-1)] & inside
+            score = float(sampled.mean(axis=-1).min(axis=-1).max())
+            out.append((score, center, direction))
+        return out
+
+    def unique_mark(candidates):
+        if not candidates:
+            return None
+        best = max(candidates, key=lambda mark: mark[0])
+        if any(math.dist(best[1], mark[1]) > 7*scale for mark in candidates):
+            return None
+        return best[1]
+
+    spans = []
+    for detour in detours:
+        gap = by_pair.get(tuple(detour['gapEdgeIds']))
+        if gap is None:
+            continue
+        low = unique_mark([mark for mark in hits(*np.asarray(gap['points'], dtype=float)) if mark[0] >= .78])
+        if low is None:
+            continue
+        _, c, d, end = np.asarray(detour['points'], dtype=float)
+        before = d + (c-d)*(12*scale/math.dist(c,d))
+        after = d + (end-d)*(12*scale/math.dist(d,end))
+        candidates = []
+        for score, center, direction in hits(before, d) + hits(d, after):
+            if score < 2/3:
+                continue
+            for p, q in fragments:
+                v = q-p
+                offset = float((center-p) @ v / (v @ v))
+                if (.15 <= offset <= .85 and abs(v @ direction) <= .65*math.hypot(*v)
+                        and math.dist(center, p+offset*v) <= 5*scale):
+                    candidates.append((score, center, direction))
+                    break
+        high = unique_mark(candidates)
+        if high is not None and math.dist(low, high) >= 45*scale:
+            spans.append({'gapEdgeIds': detour['gapEdgeIds'],
+                          'a': low.round(2).tolist(), 'b': high.round(2).tolist()})
+    return spans
+
+
+def _recover_detour_length_proposals(bgr, spans, annotations, document_model, qwen_status):
+    """Offer an OCR-confirmed number for a raster span, pending operator review."""
+    if not spans or not qwen_status.get('available'):
+        return
+    gray = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
+    scale = min(gray.size) / 906
+    dimensions = document_model.setdefault('dimensions', [])
+    url = os.getenv('OLLAMA_CHAT_URL', 'http://127.0.0.1:11434/api/chat')
+    model = qwen_status.get('model') or os.getenv('QWEN_MODEL', 'qwen3-vl:4b-instruct')
+    prompt = ('Copy the handwritten digits in the center in their physical order, left to right. '
+              'Return JSON with field text containing only the digits. '
+              'If unclear, return an empty string. Do not guess.')
+    used = set()
+    for span in spans[:3]:
+        a, b = np.asarray([span['a'], span['b']], dtype=float)
+        length = math.dist(a, b)
+        if length < 45*scale:
+            continue
+        direction = (b-a)/length
+        if not (.4 <= direction[0] <= .85 and direction[1] < -.45):
+            continue
+        normal = np.array([-direction[1], direction[0]])
+        fragments = []
+        for annotation in annotations:
+            if annotation.get('source') not in ('tesseract', 'tesseract-tile') or annotation.get('note_row'):
+                continue
+            box = annotation.get('bbox') or {}
+            x, y, w, h = (box.get(key) for key in ('x', 'y', 'w', 'h'))
+            if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (x,y,w,h)):
+                continue
+            if not (12*scale <= w <= 32*scale and 8*scale <= h <= 24*scale):
+                continue
+            raw = str(annotation.get('text') or '').strip()
+            if not re.fullmatch(r'[A-Za-zА-Яа-яЁё]{1,3}', raw):
+                continue
+            delta = np.array([x+w/2, y+h/2])-a
+            if .19 <= delta @ direction / length <= .67 and -27*scale <= delta @ normal <= -8*scale:
+                fragments.append((annotation, x,y,w,h))
+        if len(fragments) != 1:
+            continue
+        annotation, x,y,w,h = fragments[0]
+        anchor_id = str(annotation.get('id') or '')
+        if not anchor_id or anchor_id in used:
+            continue
+        if not _analysis_has_qwen_budget(60, 0, 10):
+            break
+        crop_box = (round(x-4*scale), round(y-22*scale), round(x+w+3*scale), round(y+h-scale))
+        if crop_box[0] < 0 or crop_box[1] < 0 or crop_box[2] > gray.width or crop_box[3] > gray.height:
+            continue
+        crop = ImageOps.autocontrast(gray.crop(crop_box))
+        skew = int(round(math.degrees(math.atan2(direction[1], direction[0]))/5)*5)
+        readings = []
+        for angle in (skew+10, skew):
+            view = ImageOps.expand(crop, border=6, fill=255).rotate(
+                angle, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=255).convert('RGB')
+            view = view.resize((view.width*6, view.height*6), Image.Resampling.BICUBIC)
+            try:
+                result, _, _ = _qwen_call(view, prompt, url=url, model=model,
+                                          timeout=30, max_edge=640, num_predict=96)
+            except (OSError, ValueError, RuntimeError):
+                break
+            readings.append(str(result.get('text') or '').strip())
+        if len(readings) != 2 or readings[0] != readings[1] or not re.fullmatch(r'[1-9]\d{3}', readings[0]):
+            continue
+        value = readings[0]
+        x0,y0,x1,y1 = crop_box
+        dimensions.append({
+            'id': f'D_detour_length_{x0}_{y0}', 'kind': 'length', 'state': 'review',
+            'rawText': value, 'value': int(value), 'unit': 'mm',
+            'bbox': {'x': x0, 'y': y0, 'w': x1-x0, 'h': y1-y0},
+            'sourceAnnotationId': anchor_id, 'source': 'qwen-detour-length-proposal',
+            'candidateSpan': {'a': span['a'], 'b': span['b']},
+        })
+        used.add(anchor_id)
+    _progress('OCR', f'Detour dimension proposals: spans={len(spans)}, confirmed_readings={len(used)}')
+
+
 def _recover_blue_terminal_dimensions(bgr, edges, annotations, document_model):
     """Recover a diagonal span from a visible blue tick to the end of its ink."""
     blue, green, red = bgr.astype(np.int16).transpose(2, 0, 1)
@@ -7045,6 +7207,10 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
     ])
     _recover_long_trunk_lengths(bgr, ink_route_candidates, annotations, document_model, qwen_status)
     _recover_diagonal_ink_lengths(bgr, ink_route_candidates, annotations, document_model, qwen_status)
+    ink_supported_gaps = _ink_supported_route_gaps(bgr, edges)
+    ink_supported_detours = _ink_supported_route_detours(bgr, edges, ink_supported_gaps)
+    detour_dimension_spans = _ink_supported_detour_dimension_spans(bgr, edges, ink_supported_gaps, ink_supported_detours)
+    _recover_detour_length_proposals(bgr, detour_dimension_spans, annotations, document_model, qwen_status)
     drawing_template = build_drawing_template(reference_path=template_path)
     clean_layout, clean_layout_diagnostics = build_clean_layout(
         document_model, template=drawing_template, review_only=not processing_complete
@@ -7072,7 +7238,6 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
     _progress('EXPORT', f'Final CAD exports written in {timings_ms["total_through_final_dxf"]:.1f} ms from analysis start')
     callout_diagnostics = {}
     numbered_callouts = _read_numbered_callouts(bgr, ocr_status.get("qwen", {}), edges, callout_diagnostics)
-    ink_supported_gaps = _ink_supported_route_gaps(bgr, edges)
     graph={"schema":"cad-reconstruction-graph/1.2","status":"needs_review","analysisStatus":"complete" if processing_complete else "incomplete","complete":processing_complete,"incompleteReasons":incomplete_reasons,
            "inkRouteCandidates":ink_route_candidates,
            "checkpointing":{"enabled":True,"directory":".checkpoints","resumeBehavior":"successful OCR tiles and PIPE tiles with accepted routes are restored; failed tiles and PIPE tiles without accepted routes are retried"},
@@ -7080,7 +7245,8 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
            "image":{"width":w,"height":h},
            "documentModel":document_model,
            "inkSupportedRouteGaps":ink_supported_gaps,
-           "inkSupportedRouteDetours":_ink_supported_route_detours(bgr, edges, ink_supported_gaps),
+           "inkSupportedRouteDetours":ink_supported_detours,
+           "inkSupportedDetourDimensionSpans":detour_dimension_spans,
            "numberedCalloutCandidates":numbered_callouts,
            "numberedCalloutDiagnostics":callout_diagnostics,
            "recognitionChannels":recognition_channels,

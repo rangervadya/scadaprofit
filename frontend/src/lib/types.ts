@@ -232,6 +232,7 @@ export type ManualCadDimension = {
   a: number[];
   b: number[];
   text: string;
+  reviewOnly?: boolean;
 };
 
 export type ManualCadJunction = {

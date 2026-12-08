@@ -931,7 +931,8 @@ export function CadEditorPage() {
                       y1={ay}
                       x2={bx}
                       y2={by}
-                      stroke={selection?.id === dimension.id ? '#f59e0b' : '#7c3aed'}
+                      stroke={selection?.id === dimension.id || dimension.reviewOnly ? '#a7651a' : '#7c3aed'}
+                      strokeDasharray={dimension.reviewOnly ? '4 3' : undefined}
                       strokeWidth="1.6"
                     />
                     <line x1={ax - 5} y1={ay - 5} x2={ax + 5} y2={ay + 5} stroke="#7c3aed" strokeWidth="1.6" />
@@ -944,7 +945,7 @@ export function CadEditorPage() {
                       textAnchor="middle"
                       fontFamily="Inter, system-ui, sans-serif"
                     >
-                      {dimension.text}
+                      {dimension.text}{dimension.reviewOnly ? " (на проверке)" : ""}
                     </text>
                   </g>
                 );
@@ -1214,6 +1215,15 @@ export function CadEditorPage() {
                   }
                 />
               </Field>
+              {selectedDimension.reviewOnly && (
+                <Button size="sm" onClick={() => patch((current) => ({
+                  ...current,
+                  dimensions: current.dimensions.map((item) => item.id === selectedDimension.id
+                    ? { ...item, reviewOnly: false } : item),
+                }))}>
+                  Подтвердить размер для экспорта
+                </Button>
+              )}
               <Button size="sm" variant="danger" icon="trash" onClick={removeSelection}>
                 Удалить размер
               </Button>

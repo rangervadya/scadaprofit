@@ -1216,13 +1216,16 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
         inferred = { a: rasterA, b: rasterB, side: offset > 0 ? -1 : 1 };
       }
     }
-    const a = point(dimension.a ?? inferred?.a, width, height);
-    const b = point(dimension.b ?? inferred?.b, width, height);
+    const candidate = !inferred && dimension.state === 'review' && !label?.noteRow
+      ? dimension.candidateSpan : null;
+    const a = point(dimension.a ?? inferred?.a ?? candidate?.a, width, height);
+    const b = point(dimension.b ?? inferred?.b ?? candidate?.b, width, height);
     const value = text(dimension.rawText || dimension.text, 60);
-    if ((dimension.state === 'confirmed' || inferred) && dimension.kind === 'length'
+    if ((dimension.state === 'confirmed' || inferred || candidate) && dimension.kind === 'length'
         && a && b && distance2d(a, b) >= 1 && value) {
       dimensions.push({ id: safeId(dimension.id, `dimension_${dimensions.length + 1}`), a, b, text: value,
         ...(inferred && !dimension.a && !dimension.b ? { side: inferred.side } : {}),
+        ...(candidate ? { reviewOnly: true } : {}),
       });
       if (dimension.source === 'qwen-diagonal-ink-length' &&
           dimension.rasterSpan && !dimension.a && !dimension.b) {
@@ -1504,6 +1507,7 @@ export function normalizeManualCadProject(input, existing = null) {
     if (!a || !b || Math.hypot(a[0] - b[0], a[1] - b[1]) < 1 || !value) continue;
     result.dimensions.push({ id: safeId(raw.id, 'dim'), a, b, text: value,
       ...(raw.side === -1 || raw.side === 1 ? { side: raw.side } : {}),
+      ...(raw.reviewOnly === true ? { reviewOnly: true } : {}),
     });
   }
   return result;
@@ -1521,7 +1525,7 @@ function collectBounds(project, { includeReview = false } = {}) {
     if (item.leaderTarget) pts.push(item.leaderTarget);
   }
   for (const item of project.labels) pts.push([item.x, item.y]);
-  for (const item of project.dimensions) pts.push(item.a, item.b);
+  for (const item of project.dimensions) if (includeReview || !item.reviewOnly) pts.push(item.a, item.b);
   if (!pts.length) return { minX: 0, minY: 0, maxX: project.width, maxY: project.height };
   const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
   const pad = Math.max(20, Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) * 0.04);
@@ -1678,6 +1682,7 @@ export function renderManualCadSvg(rawProject, { includeReview = false } = {}) {
   parts.push('</g>');
   parts.push('<g id="DIMENSIONS" fill="none" stroke="#222" stroke-width="0.28">');
   for (const dim of project.dimensions) {
+    if (dim.reviewOnly && !includeReview) continue;
     const a = map(dim.a), b = map(dim.b);
     parts.push(`<path d="M ${fmt(a[0])} ${fmt(a[1])} L ${fmt(b[0])} ${fmt(b[1])} M ${fmt(a[0] - 1.2)} ${fmt(a[1] - 1.2)} l 2.4 2.4 M ${fmt(b[0] - 1.2)} ${fmt(b[1] - 1.2)} l 2.4 2.4"/>`);
     parts.push(`<text x="${fmt((a[0] + b[0]) / 2)}" y="${fmt((a[1] + b[1]) / 2 - 1.3)}" text-anchor="middle" font-size="2.5" fill="#111" stroke="none">${esc(dim.text)}</text>`);
@@ -1765,6 +1770,7 @@ function renderLpgCadR1Svg(project, { includeReview = false } = {}) {
   for (const symbol of project.symbols) if ((!symbol.reviewOnly && symbol.type !== 'unknown') || (includeReview && (symbol.reviewOnly || symbol.type === 'unknown'))) parts.push(symbolMarkup(symbol, map));
   parts.push('</g><g id="DIMENSIONS" fill="none" stroke="#222" stroke-width="0.25" font-family="Arial,sans-serif" font-style="italic">');
   for (const dim of project.dimensions) {
+    if (dim.reviewOnly && !includeReview) continue;
     const drawing = sheetDimension(dim, map);
     if (!drawing) continue;
     for (const [a,b] of drawing.lines) {
@@ -1981,6 +1987,7 @@ export function renderManualCadDxf(rawProject) {
     addDxfText(out, 'TEXT', label.text, p, label.size * scale, label.anchor, label.rotation);
   }
   for (const dim of project.dimensions) {
+    if (dim.reviewOnly) continue;
     const a = dxfPoint(dim.a), b = dxfPoint(dim.b);
     addDxfLine(out, 'DIMENSIONS', a, b);
     addDxfText(out, 'DIMENSIONS', dim.text, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2 + 1.5], 2.3);
@@ -2061,6 +2068,7 @@ function renderLpgCadR1Dxf(project) {
   }
   for (const label of project.labels.filter(label => !label.reviewOnly)) addDxfText(out, 'TEXT', label.text, toDxf([label.x,label.y]), label.size * scale, label.anchor, label.rotation, 15);
   for (const dim of project.dimensions) {
+    if (dim.reviewOnly) continue;
     const drawing = sheetDimension(dim, map);
     if (!drawing) continue;
     const flip = ([x,y]) => [x,pageH-y];
