@@ -489,12 +489,48 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
   }
 
   const pipesByGapId = new Map(pipes.map(pipe => [pipe.id, pipe]));
+  const gapEdgesById = new Map(edgeRecords.map(record => [String(record.edge.id), record.edge]));
   for (const gap of (Array.isArray(graph?.inkSupportedRouteGaps) ? graph.inkSupportedRouteGaps : [])) {
     if (gap?.edgeIds?.length !== 2 || gap?.points?.length !== 2) continue;
     const [first, second] = gap.edgeIds.map(id => pipesByGapId.get(primaryPipeIdsByEdge.get(String(id))));
     const [a, b] = gap.points.map(value => point(value, width, height));
     const verticalRaw = gap.kind === 'vertical-raw-continuation';
-    if (!a || !b || !first || !second || first === second ||
+    if (!a || !b) continue;
+    if (!first && !second && !verticalRaw &&
+        distance2d(a, b) >= 4 && distance2d(a, b) <= 18 &&
+        !isExcludedStroke({ geometry: [a, b] })) {
+      // The raster gap already verifies opposed directions at one graph node.
+      // Recover two short pieces only when both belong to the same primary network component.
+      const ids = gap.edgeIds.map(String);
+      const [leftEdge, rightEdge] = ids.map(id => gapEdgesById.get(id));
+      const [left, right] = ids.map(id => pipesByGapId.get(id));
+      if (leftEdge?.component_id && leftEdge.component_id === rightEdge?.component_id &&
+          [leftEdge, rightEdge].every(edge => edge.cad_include === true &&
+            edge.topology_network_candidate === true && edge.ink_support >= .98 &&
+            edge.auto_joined_gap === true && edge.text_crossing !== true &&
+            (edge.ocr_overlap ?? 0) === 0) &&
+          left?.reviewOnly && right?.reviewOnly && left !== right &&
+          left.points.length === 2 && right.points.length === 2 &&
+          left.kind === right.kind && left.diameter === right.diameter && left.name === right.name) {
+        const farEnd = (pipe, endpoint) => {
+          const index = pipe.points.findIndex(candidate => distance2d(candidate, endpoint) <= .75);
+          return index < 0 ? null : pipe.points[1 - index];
+        };
+        const before = farEnd(left, a), after = farEnd(right, b);
+        if (before && after && distance2d(before, after) >= 55 &&
+            !isExcludedStroke({ geometry: [before, after] })) {
+          left.points = [before, a, b, after];
+          left.reviewOnly = false;
+          left.reviewReason = '';
+          left.source = 'ink-supported-gap';
+          for (const id of ids) primaryPipeIdsByEdge.set(id, left.id);
+          pipesByGapId.delete(right.id);
+          pipes.splice(pipes.indexOf(right), 1);
+          continue;
+        }
+      }
+    }
+    if (!first || !second || first === second ||
         first.kind !== second.kind || first.diameter !== second.diameter ||
         distance2d(a, b) < 4 || distance2d(a, b) > (verticalRaw ? 48 : 18) ||
         isExcludedStroke({ geometry: [a, b] })) continue;
