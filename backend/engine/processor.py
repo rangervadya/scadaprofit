@@ -4443,7 +4443,13 @@ def _diagonal_ink_length_crops(gray, routes):
         first, second = continuations
         if first[0]-length > 22*scale or second[0] > first[1]:
             continue
-        span = int(math.ceil(max(first[1], second[1])))
+        end_offset = max(first[1], second[1])
+        span = int(math.ceil(end_offset))
+        terminals = [b for a, b, _ in strokes
+                     if abs((b-origin)@direction - end_offset) < 1e-6
+                     and max(abs((a-origin)@normal), abs((b-origin)@normal)) <= 4*scale]
+        terminal = terminals[0]
+        guide = (origin, direction, normal, terminal, (length+first[0])/2)
         strip_origin = origin - normal * (40*scale)
         a, c = direction
         b, d = normal
@@ -4479,7 +4485,55 @@ def _diagonal_ink_length_crops(gray, routes):
                 continue
             claimed.add(key)
             split = (group[1][0]+group[1][2]+group[2][0])//2-left
-            yield box, strip.crop((left,top,right,bottom)), split
+            yield box, strip.crop((left,top,right,bottom)), split, guide, (left,right)
+
+
+def _diagonal_ink_dimension_spans(gray, guide, detections):
+    """Split a diagonal into three spans if both cross-marks are visible."""
+    if len(detections) != 3:
+        return
+    scale = min(gray.size) / 1305
+    origin, direction, normal, terminal, gap = guide
+    length = int(math.ceil((terminal-origin)@direction))
+    margin = max(1, round(35*scale))
+    x, y = origin - normal*margin
+    a, c = direction
+    b, d = normal
+    strip = gray.transform((length, 2*margin), Image.Transform.AFFINE,
+        (a,b,x,c,d,y), Image.Resampling.BICUBIC, fillcolor=255)
+    ink = np.asarray(strip) < 170
+
+    def cross_mark(left, right):
+        # Both sides of the axis must carry ink in the space between labels.
+        lo = max(0, left)
+        hi = min(length, right)
+        if hi-lo < 18*scale:
+            return None
+        centers = []
+        for lo_y, hi_y in ((-16,-3), (4,17)):
+            profile = ink[margin+round(lo_y*scale):margin+round(hi_y*scale), lo:hi].sum(axis=0)
+            hits = np.flatnonzero(profile >= max(2, round(3*scale)))
+            if len(hits) < 4*scale or hits[-1]-hits[0] > 28*scale:
+                return None
+            if hits[0] < 2*scale or hi-lo-1-hits[-1] < 2*scale:
+                return None
+            centers.append(lo + float(np.average(hits, weights=profile[hits])))
+        if abs(centers[0]-centers[1]) > 17*scale:
+            return None
+        return sum(centers)/2
+
+    detections.sort(key=lambda hit: hit[0])
+    bounds = [cross_mark(first[1], second[0]) for first, second in zip(detections,detections[1:])]
+    if any(bound is None for bound in bounds) or abs(bounds[1]-gap) > 10*scale:
+        return
+    points = [origin, *(origin + direction*t for t in bounds), terminal]
+    if any(math.dist(a,b) < 45*scale for a,b in zip(points,points[1:])):
+        return
+    limit = np.array(gray.size)
+    if any(np.any(p < 0) or np.any(p >= limit) for p in points):
+        return
+    for (_, _, dimension), a, b in zip(detections, points, points[1:]):
+        dimension['rasterSpan'] = {'a': a.round(2).tolist(), 'b': b.round(2).tolist()}
 
 
 def _recover_diagonal_ink_lengths(bgr, routes, annotations, document_model, qwen_status):
@@ -4516,7 +4570,8 @@ def _recover_diagonal_ink_lengths(bgr, routes, annotations, document_model, qwen
             return ''
         return str(result.get('text') or '').strip()
 
-    for box, crop, split in crops:
+    by_guide = {}
+    for box, crop, split, guide, (left_edge, right_edge) in crops:
         if any(_boxes_overlap(box, other) >= .35 for other in existing):
             continue
         if attempts >= 3 or not _analysis_has_qwen_budget(30, 0, 20):
@@ -4540,12 +4595,19 @@ def _recover_diagonal_ink_lengths(bgr, routes, annotations, document_model, qwen
         labels.append({'id': annotation_id, 'text': value, 'bbox': box, 'source': source,
                        'state': 'review', 'role': 'dimension_value', 'targetId': dimension_id,
                        'ocrAgreed': True, 'confidence': .7})
-        dimensions.append({'id': dimension_id, 'kind': 'length', 'state': 'review', 'bbox': box,
-                           'value': int(value), 'rawText': value, 'text': value, 'targetId': None,
-                           'sourceAnnotationId': annotation_id, 'source': source, 'confidence': .7})
+        dimension = {'id': dimension_id, 'kind': 'length', 'state': 'review', 'bbox': box,
+                     'value': int(value), 'rawText': value, 'text': value, 'targetId': None,
+                     'sourceAnnotationId': annotation_id, 'source': source, 'confidence': .7}
+        dimensions.append(dimension)
+        by_guide.setdefault(id(guide), (guide, []))[1].append((left_edge, right_edge, dimension))
         existing.append(box)
         accepted += 1
-    _progress('OCR', f'Diagonal ink dimensions: candidates={len(crops)}, attempts={attempts}, confirmed={accepted}')
+    confirmed_spans = 0
+    for guide, detections in by_guide.values():
+        _diagonal_ink_dimension_spans(gray, guide, detections)
+        confirmed_spans += sum('rasterSpan' in item[2] for item in detections)
+    _progress('OCR', f'Diagonal ink dimensions: candidates={len(crops)}, attempts={attempts}, '
+                     f'confirmed={accepted}, spans={confirmed_spans}')
 
 
 def _long_blue_ink_routes(bgr: np.ndarray, text_boxes: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
