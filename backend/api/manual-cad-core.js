@@ -869,8 +869,11 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const listFragment = ['qwen3-vl', 'tesseract', 'tesseract-tile'].includes(raw.source)
       && listBoxes.some(box => cx >= box.x && cx < box.x + box.w && cy >= box.y && cy < box.y + box.h);
     const unassignedNote = raw.source === 'qwen3-vl-block' && !raw.targetId && !(raw.ocrAgreed || raw.ocr_agreed);
+    const ambiguousPipeLabel = raw.role === 'pipe_label' && raw.source === 'qwen3-vl'
+      && raw.state !== 'confirmed' && raw.verified !== true && !(raw.ocrAgreed || raw.ocr_agreed)
+      && /^(?:[\p{L}]|\d{1,3})\s*\+\s*\d{2,3}$/u.test(textValue);
     seenLabelIds.add(labelId);
-    labels.push({ id: safeId(labelId, 'ocr'), text: textValue, x, y, size: Math.min(height * (noteRow ? 0.65 : 1), 24), rotation: 0, anchor: noteRow ? 'start' : 'middle', reviewOnly: listFragment || unassignedNote || uncertainText || raw.state === 'review' || raw.verified === false || raw.include === false });
+    labels.push({ id: safeId(labelId, 'ocr'), text: textValue, x, y, size: Math.min(height * (noteRow ? 0.65 : 1), 24), rotation: 0, anchor: noteRow ? 'start' : 'middle', reviewOnly: listFragment || unassignedNote || uncertainText || ambiguousPipeLabel || raw.state === 'review' || raw.verified === false || raw.include === false });
   };
   const sourceLabels = Array.isArray(documentModel.labels) ? documentModel.labels : [];
   if (sourceLabels.length) sourceLabels.forEach((label, index) => addLabel(label, `ocr_${index + 1}`));
