@@ -552,14 +552,14 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       return (near(start) || near(end)) && Math.abs(across(start) - across(end)) >= length * 0.5;
     });
   };
-  const addVisibleInkRuns = (points, index, anchoredBranch = false) => {
+  const addVisibleInkRuns = (points, index, anchoredBranch = false, rasterChain = false) => {
     const [start, end] = points;
     const length = distance2d(start, end);
-    if (!anchoredBranch && length < Math.min(width, height) * 0.25) return false;
+    if (!anchoredBranch && !rasterChain && length < Math.min(width, height) * 0.25) return false;
     const dx = (end[0] - start[0]) / length, dy = (end[1] - start[1]) / length;
     const nearDetected = point => edgeRecords.some(({ points: segment }) =>
       segment.some(endpoint => distance2d(endpoint, point) <= 9));
-    if (!anchoredBranch && (!nearDetected(start) || !nearDetected(end))) return false;
+    if (!anchoredBranch && !rasterChain && (!nearDetected(start) || !nearDetected(end))) return false;
 
     const covered = primaryStrokeSegments.flatMap(([a, b]) => {
       const along = ([x, y]) => (x - start[0]) * dx + (y - start[1]) * dy;
@@ -576,7 +576,8 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       if (first - cursor >= 24) {
         const run = [pointAt(cursor), pointAt(first)];
         if (!isExcludedStroke({ geometry: run })) {
-          const id = safeId(`ink_visible_${index + 1}_${++count}`, 'ink_visible');
+          const runKey = rasterChain ? index : index + 1;
+          const id = safeId(`ink_visible_${runKey}_${++count}`, 'ink_visible');
           if (!usedPipeIds.has(id)) {
             usedPipeIds.add(id);
             pipes.push({ id, name: '', diameter: '', kind: anchoredBranch ? 'branch' : 'pipe', points: run,
@@ -649,6 +650,60 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       source: 'ink-supported-trunk', reviewOnly: false });
     primaryStrokeSegments.push(...points.slice(1).map((end, i) => [points[i], end]));
   }
+  // Preserve visible, independently supported pieces of a diagonal run.
+  // An interruption between pieces stays open, including at a fitting mark.
+  const diagonalInk = inkRoutes.flatMap((route, index) => {
+    const points = route?.points;
+    if (route?.branch_candidate === true || !(route?.ink_support >= .98) ||
+        points?.length !== 2 || !points.every(p =>
+          Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)) ||
+        isExcludedStroke({ geometry: points })) return [];
+    const [a, b] = points[0][0] <= points[1][0] ? points : [...points].reverse();
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const length = distance2d(a, b);
+    if (length < Math.min(width, height) * .045 ||
+        Math.abs(dy) < dx * .45 || Math.abs(dy) > dx * 1.8) return [];
+    return [{ a, b, length, index, inkSupport: route.ink_support }];
+  });
+  const emittedDiagonals = new Set();
+  for (const seed of diagonalInk) {
+    if (seed.inkSupport < .995 || seed.length < Math.min(width, height) * .16 ||
+        emittedDiagonals.has(seed.index)) continue;
+    const dx = (seed.b[0] - seed.a[0]) / seed.length;
+    const dy = (seed.b[1] - seed.a[1]) / seed.length;
+    const along = ([x, y]) => (x - seed.a[0]) * dx + (y - seed.a[1]) * dy;
+    const across = ([x, y]) => Math.abs((x - seed.a[0]) * dy - (y - seed.a[1]) * dx);
+    const aligned = diagonalInk.filter(({ a, b, index }) => !emittedDiagonals.has(index) &&
+      across(a) <= 4 && across(b) <= 4)
+      .map(stroke => ({ ...stroke, start: along(stroke.a), end: along(stroke.b) }))
+      .sort((a, b) => a.start - b.start);
+    const pieces = [];
+    for (const stroke of aligned) {
+      const current = pieces.at(-1);
+      if (current && stroke.start <= current.end) {
+        if (stroke.end > current.end) {
+          current.end = stroke.end;
+          current.b = stroke.b;
+        }
+        current.indices.push(stroke.index);
+      } else {
+        pieces.push({ ...stroke, indices: [stroke.index] });
+      }
+    }
+    const position = pieces.findIndex(piece => piece.indices.includes(seed.index));
+    const continuation = pieces.filter((piece, i) => {
+      if (Math.abs(i - position) !== 1 || piece.indices.length < 2) return false;
+      const origin = pieces[position];
+      const gap = i < position ? origin.start - piece.end : piece.start - origin.end;
+      return gap >= 4 && gap <= 22 && piece.end - piece.start >= Math.min(width, height) * .055;
+    });
+    if (continuation.length !== 1) continue;
+    for (const piece of [pieces[position], continuation[0]]) {
+      addVisibleInkRuns([piece.a, piece.b], `diagonal_${piece.index + 1}`, false, true);
+      for (const index of piece.indices) emittedDiagonals.add(index);
+    }
+  }
+
   for (const [index, candidate] of inkRoutes.slice(0, 58).entries()) {
     if (!(candidate?.ink_support >= 0.7) || candidate.points?.length !== 2) continue;
     const points = candidate.points;
