@@ -1149,7 +1149,7 @@ class GraphTests(unittest.TestCase):
                 def __enter__(self): return self
                 def __exit__(self, *_args): return False
                 def read(self): return json.dumps(response_body).encode('utf-8')
-            with patch.dict(os.environ, {"QWEN_PIPE_MAX_IMAGE_EDGE": "2000", "QWEN_PIPE_TRACE_TIMEOUT": "20",
+            with patch.dict(os.environ, {"QWEN_PIPE_MAX_IMAGE_EDGE": "2000", "QWEN_PIPE_TILE_GRID": "1", "QWEN_PIPE_NORMALIZED_COORDS": "0", "QWEN_PIPE_MIN_CONFIDENCE": "35", "QWEN_PIPE_UPSCALE": "1.0", "QWEN_PIPE_TRACE_TIMEOUT": "20",
                 "OLLAMA_CHAT_URL": "http://ollama.test/api/chat", "QWEN_MODEL": "qwen3-vl:4b"}), \
                  patch('processor.urllib.request.urlopen', return_value=FakeResponse()):
                 routes, status = processor._qwen_semantic_routes(str(image_path), 4000, 2000)

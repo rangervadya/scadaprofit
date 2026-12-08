@@ -5922,13 +5922,13 @@ def select_primary_cad_edges(nodes: list[dict[str, Any]], edges: list[dict[str, 
             keep = total >= min_path
             reason = 'coherent-route' if keep else 'short-fragment'
 
-        if continuation and total >= min_path and not has_text_role:
+        if continuation and total >= min_path and not has_text_role and (not has_ambiguous_role or keep):
             keep = True
             reason = 'collinear-continuation'
 
         # The earlier endpoint heuristic can explicitly identify a short
         # detached, coaxial continuation across a small scan gap. Preserve it.
-        if any(edges[index].get('continuation_candidate') for index in path_edges) and total >= 8.0 and not has_text_role:
+        if any(edges[index].get('continuation_candidate') for index in path_edges) and total >= 8.0 and not has_text_role and (not has_ambiguous_role or keep):
             keep = True
             reason = 'collinear-continuation'
 
