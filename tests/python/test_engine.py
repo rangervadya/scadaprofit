@@ -273,8 +273,8 @@ class GraphTests(unittest.TestCase):
         }
         updated, diagnostics = link_annotations(model)
         self.assertEqual(updated["dimensions"][0]["targetId"], "E1")
-        self.assertEqual(updated["dimensions"][0]["state"], "primary")
-        self.assertEqual(updated["reviewTasks"][0]["status"], "resolved")
+        self.assertEqual(updated["dimensions"][0]["state"], "review")
+        self.assertEqual(updated["reviewTasks"][0]["status"], "open")
         self.assertEqual(diagnostics["linkedDimensions"], 1)
 
     def test_dimension_between_two_equal_pipes_keeps_alternatives(self):

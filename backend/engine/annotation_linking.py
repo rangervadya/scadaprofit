@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import math
+import re
 from typing import Any
 
 
@@ -86,6 +87,25 @@ def _distance_to_box(point: tuple[float, float], box: dict[str, Any]) -> float:
     return math.hypot(dx, dy)
 
 
+def _dimension_has_semantic_evidence(dimension: dict[str, Any], label: dict[str, Any] | None) -> bool:
+    """OCR confidence and proximity alone do not establish a dimension's meaning."""
+    if dimension.get('include') is False or dimension.get('verified') is False:
+        return False
+    if dimension.get('verified') is True:
+        return True  # Explicit confirmation of the dimension, not just its OCR label.
+    if not label or label.get('state') != 'primary' or label.get('noteRow') or label.get('note_row'):
+        return False
+    raw = str(dimension.get('rawText') or '').strip()
+    number = r'[0-9]+(?:[.,][0-9]+)?'
+    if dimension.get('kind') == 'diameter':
+        return bool(re.fullmatch(r'(?:DN|ДУ|Ø|⌀|Φ|Ф)\s*' + number + r'(?:\s*(?:мм|mm))?', raw, re.IGNORECASE))
+    if dimension.get('kind') == 'length':
+        # The inferred unit field is not evidence: the channel assigns mm to
+        # bare OCR numbers too. Require a unit visible in the original text.
+        return bool(re.fullmatch(number + r'\s*(?:мм|mm|см|cm|м|m)', raw, re.IGNORECASE))
+    return False
+
+
 def link_annotations(model: dict[str, Any]) -> tuple[dict[str, Any], dict[str, int]]:
     """Attach only unambiguous nearby annotations; retain alternatives otherwise."""
     updated = deepcopy(model)
@@ -100,6 +120,10 @@ def link_annotations(model: dict[str, Any]) -> tuple[dict[str, Any], dict[str, i
     linked_dimensions = ambiguous_dimensions = linked_labels = 0
 
     for dimension in updated.get('dimensions', []):
+        if dimension.get('state') in {'confirmed', 'rejected'}:
+            continue
+        if dimension.get('state') == 'primary' and dimension.get('targetId'):
+            continue  # Preserve previously confirmed assignments.
         box = dimension.get('bbox') or {}
         if _box_center(box) is None:
             continue
@@ -107,14 +131,16 @@ def link_annotations(model: dict[str, Any]) -> tuple[dict[str, Any], dict[str, i
         nearby = [(distance, target_id) for distance, target_id in ranked if distance <= dimension_limit]
         dimension['candidateTargetIds'] = [target_id for _, target_id in nearby[:3]]
         unambiguous = len(nearby) == 1 or (len(nearby) >= 2 and nearby[1][0] - nearby[0][0] >= max(7.0, nearby[0][0] * 0.35))
+        source_label = labels_by_id.get(str(dimension.get('sourceAnnotationId')))
         if nearby and unambiguous:
             dimension['targetId'] = nearby[0][1]
             dimension['assignmentDistancePx'] = round(nearby[0][0], 2)
-            dimension['state'] = 'primary'
+            confirmed = _dimension_has_semantic_evidence(dimension, source_label)
+            dimension['state'] = 'primary' if confirmed else 'review'
             linked_dimensions += 1
             for task in tasks:
                 if task.get('kind') == 'assign_dimension' and dimension.get('id') in (task.get('targetIds') or []):
-                    task['status'] = 'resolved'
+                    task['status'] = 'resolved' if confirmed else 'open'
         elif len(nearby) >= 2:
             ambiguous_dimensions += 1
 
