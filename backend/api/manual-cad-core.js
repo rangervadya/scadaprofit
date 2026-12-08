@@ -1190,8 +1190,19 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       }
       continue;
     }
-    if (dimension?.sourceAnnotationId && seenLabelIds.has(String(dimension.sourceAnnotationId))) continue;
-    if (dimension?.rawText) addLabel({ ...dimension, id: dimension.sourceAnnotationId || dimension.id, text: dimension.rawText }, dimension.id);
+    const needsLengthReview = dimension.kind === 'length' && dimension.state !== 'confirmed';
+    if (dimension.sourceAnnotationId && seenLabelIds.has(String(dimension.sourceAnnotationId))) {
+      // The OCR text may be primary even when its dimension has no proven span.
+      if (needsLengthReview && label?.role === 'dimension_value') {
+        const caption = labels.find(item => item.id === safeId(dimension.sourceAnnotationId, 'ocr'));
+        if (caption) caption.reviewOnly = true;
+      }
+      continue;
+    }
+    if (dimension.rawText) addLabel({
+      ...dimension, ...(needsLengthReview ? { state: 'review' } : {}),
+      id: dimension.sourceAnnotationId || dimension.id, text: dimension.rawText
+    }, dimension.id);
   }
 
   // Import classified symbols as editable objects and compact unknown marks as
@@ -1946,7 +1957,8 @@ function renderLpgCadR1Dxf(project) {
     addDxfPolyline(out, layer, points.map(([x, y]) => [x, pageH - y]), closed);
   addPolyline('SHEET', [[5,5],[pageW-5,5],[pageW-5,pageH-5],[5,pageH-5]], true);
   addPolyline('SHEET', [[area.x,area.y],[area.x+area.w,area.y],[area.x+area.w,area.y+area.h],[area.x,area.y+area.h]], true);
-  const addTextAtPage = (layer, value, p, height = 2.4) => addDxfText(out, layer, value, [p[0], pageH - p[1]], height);
+  const addTextAtPage = (layer, value, p, height = 2.4, anchor = 'start') =>
+    addDxfText(out, layer, value, [p[0], pageH - p[1]], height, anchor);
   for (const pipe of project.pipes) {
     if (pipe.visible === false || pipe.reviewOnly) continue;
     const layer = pipe.kind === 'riser' ? 'RISERS' : pipe.kind === 'branch' ? 'BRANCH' : 'PIPE_MAIN';
@@ -1967,7 +1979,7 @@ function renderLpgCadR1Dxf(project) {
     project.riserGroups.forEach((group,groupIndex)=>{
       const left=riserLayout.x+groupIndex*columnW, center=left+columnW/2;
       const labelWidth=Math.min(13,columnW*.38);
-      addTextAtPage('RISER_GROUPS',group.name,[center,top+8],1.8);
+      addTextAtPage('RISER_GROUPS',group.name,[center,top+8],1.8,'middle');
       addDxfLine(out,'RISER_GROUPS',[center,pageH-contentTop],[center,pageH-contentBottom]);
       if(groupIndex>0) addDxfLine(out,'RISER_GROUPS',[left,pageH-(top+6)],[left,pageH-contentBottom]);
       group.apartments.forEach((apartment,apartmentIndex)=>{
@@ -1977,7 +1989,7 @@ function renderLpgCadR1Dxf(project) {
         addDxfLine(out,'RISER_GROUPS',[center,pageH-y],[branchEnd,pageH-y]);
         addDxfCircle(out,'RISER_GROUPS',[center,pageH-y],.62);
         addPolyline('RISER_GROUPS',[[boxX,y-boxH/2],[boxX+labelWidth,y-boxH/2],[boxX+labelWidth,y+boxH/2],[boxX,y+boxH/2]],true);
-        addTextAtPage('RISER_GROUPS',apartment,[boxX+labelWidth/2,y+0.6],Math.min(2,Math.max(1.25,rowStep*.43)));
+        addTextAtPage('RISER_GROUPS',apartment,[boxX+labelWidth/2,y+0.6],Math.min(2,Math.max(1.25,rowStep*.43)),'middle');
       });
     });
   }
@@ -1995,11 +2007,11 @@ function renderLpgCadR1Dxf(project) {
     for (const [a,b] of drawing.lines) addDxfLine(out, 'DIMENSIONS', flip(a), flip(b));
     addDxfText(out, 'DIMENSIONS', dim.text, flip(drawing.position), 2.1, 'middle', drawing.angle, 15);
   }
-  addTextAtPage('HEADER', project.inspectionTitle, [pageW/2,5], 2.4);
-  addTextAtPage('HEADER', 'ПРОДОЛЖЕНИЕ ПРИЛОЖЕНИЯ', [pageW-7,12], 3.6);
-  addTextAtPage('HEADER', 'СХЕМА', [pageW/2,23], 3.0);
-  addTextAtPage('HEADER', project.schemeSubtitle, [pageW/2,28], 2.4);
-  addTextAtPage('HEADER', `по адресу: ${[project.siteAddress, project.entrance ? `подъезд ${project.entrance}` : ''].filter(Boolean).join(', ') || 'адрес не указан'}`, [pageW/2,34], 2.2);
+  addTextAtPage('HEADER', project.inspectionTitle, [pageW/2,5], 2.4, 'middle');
+  addTextAtPage('HEADER', 'ПРОДОЛЖЕНИЕ ПРИЛОЖЕНИЯ', [pageW-7,12], 3.6, 'end');
+  addTextAtPage('HEADER', 'СХЕМА', [pageW/2,23], 3.0, 'middle');
+  addTextAtPage('HEADER', project.schemeSubtitle, [pageW/2,28], 2.4, 'middle');
+  addTextAtPage('HEADER', `по адресу: ${[project.siteAddress, project.entrance ? `подъезд ${project.entrance}` : ''].filter(Boolean).join(', ') || 'адрес не указан'}`, [pageW/2,34], 2.2, 'middle');
   const lx = pageW - (project.page === 'landscape' ? 112 : 82);
   const ly = legend?.y ?? pageH - 58;
   const legendBottom = ly + (legend?.height ?? 31);
@@ -2029,7 +2041,7 @@ function renderLpgCadR1Dxf(project) {
   }
   addTextAtPage('SIGNATURES',`Схему составил: ${project.schemeAuthor || project.preparedBy || '________________'}`,[lx,pageH-19],2.0);
   addTextAtPage('SIGNATURES',`Схему начертил: ${project.schemeChecker || '________________'}`,[lx,pageH-14],2.0);
-  addTextAtPage('SIGNATURES','Лист 1 / 1',[pageW-6,pageH-10],2.0);
+  addTextAtPage('SIGNATURES','Лист 1 / 1',[pageW-6,pageH-10],2.0,'end');
   if (project.notes) addTextAtPage('SIGNATURES',`Примечание: ${sheetNote(project)}`,[10,(riserLayout ? riserLayout.y-2 : ly-4)],1.7);
   out.push('0','ENDSEC','0','EOF');
   return out.join('\n')+'\n';
