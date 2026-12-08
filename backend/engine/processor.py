@@ -4488,6 +4488,65 @@ def _diagonal_ink_length_crops(gray, routes):
             yield box, strip.crop((left,top,right,bottom)), split, guide, (left,right)
 
 
+def _diagonal_boundary_symbol(gray, center, direction, normal, scale):
+    """Suggest a joint by comparing transverse strokes with the pipe axis."""
+    half_width, half_height = 32, 23
+    along, across = direction * scale, normal * scale
+    origin = center - along * half_width - across * half_height
+    crop = gray.transform((2 * half_width, 2 * half_height), Image.Transform.AFFINE,
+        (along[0], across[0], origin[0], along[1], across[1], origin[1]),
+        Image.Resampling.BICUBIC, fillcolor=255)
+
+    def classify(threshold):
+        ink = np.asarray(crop) < threshold
+        axis = ink[half_height - 3:half_height + 4].any(axis=0)
+        if axis[:15].mean() < .7 or axis[-15:].mean() < .7:
+            return None
+        lines = cv2.HoughLinesP(ink.astype(np.uint8) * 255, 1, np.pi / 180, 8,
+                                minLineLength=8, maxLineGap=3)
+        if lines is None:
+            return None
+        lines = lines.reshape(-1, 4)
+        middle = np.flatnonzero(~axis[half_width - 3:half_width + 4])
+        if middle.size:
+            gaps = np.flatnonzero(np.diff(np.r_[True, axis, True]) != 0).reshape(-1, 2)
+            for left, right in gaps:
+                if not (left <= half_width + 3 and right >= half_width - 3
+                        and 5 <= right - left <= 23):
+                    continue
+                bars = []
+                for x1, y1, x2, y2 in lines:
+                    dy = int(y2 - y1)
+                    if min(y1, y2) > half_height - 6 or max(y1, y2) < half_height + 6:
+                        continue
+                    slope = int(x2 - x1) / dy
+                    if abs(slope) <= 1:
+                        bars.append((x1 + (half_height - y1) * slope, slope))
+                if any(abs(a - left) <= 4 and abs(b - right) <= 4 and b - a >= 6
+                       and abs(sa - sb) <= .35
+                       for a, sa in bars for b, sb in bars):
+                    return 'flanged_joint'
+            return None
+
+        if axis[15:-15].mean() < .9:
+            return None
+        # The legend shows one short stroke parallel to the pipe on each side.
+        rails = []
+        for x1, y1, x2, y2 in lines:
+            dx = abs(int(x2 - x1))
+            offset = (y1 + y2) / 2 - half_height
+            x = (x1 + x2) / 2 - half_width
+            if 9 <= dx <= 22 and abs(y2 - y1) <= dx * .25 and 6 <= abs(offset) <= 14 and abs(x) <= 16:
+                rails.append((x, offset, dx))
+        if any(5 <= abs(a - b) <= 22 and abs(ya + yb) <= 5 and abs(la - lb) <= 6
+               for a, ya, la in rails if ya < 0 for b, yb, lb in rails if yb > 0):
+            return 'threaded_joint'
+        return None
+
+    first = classify(165)
+    return first if first and first == classify(190) else None
+
+
 def _diagonal_ink_dimension_spans(gray, guide, detections):
     """Split a diagonal into three spans if both cross-marks are visible."""
     if len(detections) != 3:
@@ -4532,8 +4591,12 @@ def _diagonal_ink_dimension_spans(gray, guide, detections):
     limit = np.array(gray.size)
     if any(np.any(p < 0) or np.any(p >= limit) for p in points):
         return
-    for (_, _, dimension), a, b in zip(detections, points, points[1:]):
+    for index, ((_, _, dimension), a, b) in enumerate(zip(detections, points, points[1:])):
         dimension['rasterSpan'] = {'a': a.round(2).tolist(), 'b': b.round(2).tolist()}
+        if index < len(bounds):
+            symbol = _diagonal_boundary_symbol(gray, b, direction, normal, scale)
+            if symbol:
+                dimension['rasterEndSymbol'] = symbol
 
 
 def _recover_diagonal_ink_lengths(bgr, routes, annotations, document_model, qwen_status):

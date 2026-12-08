@@ -1166,7 +1166,7 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       });
       if (dimension.source === 'qwen-diagonal-ink-length' &&
           dimension.rasterSpan && !dimension.a && !dimension.b) {
-        diagonalInkSpans.push({ a, b });
+        diagonalInkSpans.push({ a, b, endSymbol: dimension.rasterEndSymbol });
       }
       if (!dimension.a && !dimension.b) {
         for (const points of inferred?.inkGaps ?? []) {
@@ -1271,18 +1271,20 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
       x: center[0], y: center[1], rotation: 0, scale: 1, leaderTarget: best.projected });
   }
 
-  // The OCR stage emits shared internal endpoints only when transverse ink
-  // is present. Use their position for review without inventing a symbol type.
+  // Shared internal endpoints come from visible boundary marks in the raster.
   for (const left of diagonalInkSpans) {
     const [x, y] = left.b;
     const hasNext = diagonalInkSpans.some(right => right !== left &&
       distance2d(right.a, left.b) <= .1 && right.b[0] > x);
     if (!hasNext || symbols.some(symbol => distance2d([symbol.x, symbol.y], [x, y]) <= 12)) continue;
+    const type = ['flanged_joint', 'threaded_joint'].includes(left.endSymbol) ? left.endSymbol : 'unknown';
     symbols.push({
       id: safeId(`diagonal_mark_${Math.round(x)}_${Math.round(y)}`, 'diagonal_mark'),
-      type: 'unknown', x, y, rotation: Math.atan2(y - left.a[1], x - left.a[0]) * 180 / Math.PI,
+      type, x, y, rotation: Math.atan2(y - left.a[1], x - left.a[0]) * 180 / Math.PI,
       scale: 1, reviewOnly: true,
-      reviewReason: 'На границе размеров виден поперечный знак. Выберите его тип по легенде схемы.'
+      reviewReason: type === 'unknown'
+        ? 'На границе размеров виден поперечный знак. Выберите его тип по легенде схемы.'
+        : `Предложение по форме штрихов: ${customerSymbols[type].label}. Сверьте с эскизом и подтвердите.`
     });
   }
 

@@ -635,3 +635,36 @@ test('customer symbols round trip and only confirmed symbols enter clean exports
   assert.ok(dxf.includes(escapeCyrillic(flange)));
   assert.ok(!dxf.includes(escapeCyrillic(thread)));
 });
+
+test('diagonal boundary type suggestions stay on review until the operator confirms them', () => {
+  const dimension = (id, rawText, a, b, rasterEndSymbol) => ({
+    id, kind: 'length', state: 'review', source: 'qwen-diagonal-ink-length', rawText,
+    bbox: { x: a[0], y: b[1] - 25, w: 42, h: 12 },
+    rasterSpan: { a, b }, rasterEndSymbol
+  });
+  const graph = {
+    image: { width: 400, height: 300 },
+    documentModel: {
+      dimensions: [
+        dimension('d1', '1170', [75, 235], [145, 170]),
+        dimension('d2', '1750', [145, 170], [220, 100], 'flanged_joint'),
+        dimension('d3', '2200', [220, 100], [285, 40], 'threaded_joint')
+      ]
+    }
+  };
+
+  const project = createManualCadProjectFromGraph(graph);
+  assert.deepEqual(project.symbols.map(({ type, reviewOnly }) => [type, reviewOnly]), [
+    ['unknown', true], ['flanged_joint', true]
+  ]);
+  assert.match(renderManualCadSvg(project, { includeReview: true }), /data-symbol-type="flanged_joint"/);
+  assert.doesNotMatch(renderManualCadSvg(project), /data-symbol-type="flanged_joint"/);
+
+  const oldGraph = structuredClone(graph);
+  delete oldGraph.documentModel.dimensions[1].rasterEndSymbol;
+  assert.equal(renderManualCadDxf(project), renderManualCadDxf(createManualCadProjectFromGraph(oldGraph)));
+
+  project.symbols[1].reviewOnly = false;
+  assert.match(renderManualCadSvg(project), /data-symbol-type="flanged_joint"/);
+  assert.match(renderManualCadDxf(project), /0\nLINE\n8\nSYMBOLS\n/);
+});

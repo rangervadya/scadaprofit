@@ -28,6 +28,39 @@ from reference_vectorization import build_reference_trace
 from centerline_vectorization import build_centerline_trace, zhang_suen_thinning
 
 
+class DiagonalBoundarySymbolTests(unittest.TestCase):
+    def test_pipe_ink_distinguishes_flange_and_threaded_joint(self):
+        from PIL import Image, ImageDraw
+
+        cases = {
+            'flange': 'flanged_joint',
+            'thread': 'threaded_joint',
+            'unmarked_gap': None,
+            'plain_pipe': None,
+            'two_crossings': None,
+        }
+        for kind, expected in cases.items():
+            with self.subTest(kind=kind):
+                image = Image.new('L', (120, 100), 255)
+                draw = ImageDraw.Draw(image)
+                if kind in ('flange', 'unmarked_gap'):
+                    draw.line([(10, 50), (54, 50)], fill=0, width=2)
+                    draw.line([(67, 50), (110, 50)], fill=0, width=2)
+                else:
+                    draw.line([(10, 50), (110, 50)], fill=0, width=2)
+                if kind == 'thread':
+                    draw.line([(46, 42), (57, 42)], fill=0, width=2)
+                    draw.line([(62, 58), (73, 58)], fill=0, width=2)
+                if kind in ('flange', 'two_crossings'):
+                    draw.line([(54, 37), (54, 63)], fill=0, width=2)
+                    draw.line([(67, 37), (67, 63)], fill=0, width=2)
+
+                result = processor._diagonal_boundary_symbol(
+                    image, np.array([60, 50]), np.array([1., 0.]), np.array([0., 1.]), 1
+                )
+                self.assertEqual(result, expected)
+
+
 class CenterlineVectorizationTests(unittest.TestCase):
     def test_cross_is_exported_as_four_open_connected_polylines(self):
         mask = np.zeros((60, 60), dtype=np.uint8)
