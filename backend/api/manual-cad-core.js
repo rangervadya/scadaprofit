@@ -167,7 +167,9 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     });
   }
   const isListStroke = edge => Array.isArray(edge.geometry) && edge.geometry.length >= 2
-    && edge.source !== 'manual' && edge.detector !== 'MANUAL' && noteBoxes.some(box => edge.geometry.every(point =>
+    && edge.source !== 'manual' && edge.detector !== 'MANUAL' && noteBoxes.some(box =>
+      !(edge.detector === 'RASTER_DIAGONAL' && edge.cad_reason === 'raster-diagonal-recovery'
+        && denseNoteBoxes.includes(box)) && edge.geometry.every(point =>
       Array.isArray(point) && point[0] >= box.x && point[0] <= box.x + box.w
       && point[1] >= box.y && point[1] <= box.y + box.h));
   const headerLabels = (Array.isArray(graph?.annotations) ? graph.annotations : [])

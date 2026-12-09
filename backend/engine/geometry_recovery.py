@@ -2,6 +2,7 @@
 from collections import defaultdict
 import math
 
+import cv2
 import numpy as np
 
 
@@ -192,3 +193,167 @@ def review_ocr_note_strokes(edges, annotations):
             edge["cad_reason"] = "ocr-note-stroke-review"
             demoted += 1
     return demoted
+
+def recover_raster_diagonal(edges, bgr, ocr_status):
+    """Recover a unique diagonal obscured by a broad OCR fallback box."""
+    height, width = bgr.shape[:2]
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    ink = gray < 185
+    allowed = {"ambiguous-component", "blue-note-block-review"}
+
+    def supported(a, b):
+        length = float(np.linalg.norm(b - a))
+        points = np.rint(np.linspace(a, b, max(2, round(length) + 1))).astype(int)
+        hits = [
+            0 <= x < width and 0 <= y < height
+            and ink[max(0, y-2):y+3, max(0, x-2):x+3].any()
+            for x, y in points
+        ]
+        longest_break = max(map(len, "".join("1" if hit else "0" for hit in hits).split("1")))
+        return np.mean(hits) >= 0.95 and longest_break <= 3
+
+    def angle(a, b):
+        norm = np.linalg.norm(a) * np.linalg.norm(b)
+        if not norm:
+            return 180.0
+        return math.degrees(math.acos(float(np.clip(np.dot(a, b) / norm, -1, 1))))
+
+    def join(left, right):
+        _, _, a, b = left
+        _, _, c, d = right
+        gap = c - b
+        length = float(np.linalg.norm(gap))
+        if length > min(width, height) * 0.075:
+            return None
+        turn = (max(angle(b-a, gap), angle(gap, d-c))
+                if length > 0.5 else angle(b-a, d-c))
+        return length if turn <= 8 and supported(b, c) else None
+
+    blocks = (ocr_status.get("qwen") or {}).get("block_diagnostics") or []
+    next_id = max(
+        (int(e["id"][1:]) for e in edges
+         if isinstance(e.get("id"), str) and e["id"].startswith("E")
+         and e["id"][1:].isdecimal()),
+        default=0,
+    ) + 1
+    recovered = 0
+
+    for block in blocks:
+        if block.get("strategy") != "whole-block-fallback":
+            continue
+        if block.get("row_peaks", 0) < 4 or block.get("accepted_lines", 0) < 3:
+            continue
+        box = block.get("bbox") or {}
+        try:
+            x, y, w, h = (float(box[k]) for k in ("x", "y", "w", "h"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (0 < w <= width * 0.35 and 0 < h <= height * 0.35):
+            continue
+
+        def inside(points):
+            return len(points) >= 2 and all(x <= px <= x+w and y <= py <= y+h
+                                            for px, py in points)
+
+        adjacent = defaultdict(list)
+        selected = []
+        for edge in edges:
+            geometry = edge.get("geometry") or []
+            raw = edge.get("raw_geometry") or []
+            if not inside(geometry):
+                continue
+            if edge.get("cad_include") is True:
+                selected.append(edge)
+                continue
+            if (edge.get("cad_reason") not in allowed or edge.get("source") == "manual"
+                    or len(geometry) != 2 or len(raw) != 2 or not inside(raw)
+                    or edge.get("ocr_overlap", 0) >= 0.1
+                    or edge.get("text_crossing") or not edge.get("component_id")):
+                continue
+            start, end = edge.get("from"), edge.get("to")
+            if not start or not end or start == end:
+                continue
+            a, b = np.asarray(raw, dtype=float)
+            g0, g1 = np.asarray(geometry, dtype=float)
+            if np.linalg.norm(a-g0) + np.linalg.norm(b-g1) > np.linalg.norm(b-g0) + np.linalg.norm(a-g1):
+                a, b = b, a
+            if np.linalg.norm(b-a) < 8 or not supported(a, b):
+                continue
+            adjacent[start].append((end, edge, a, b))
+            adjacent[end].append((start, edge, b, a))
+
+        candidates = defaultdict(list)
+        for start, first_edges in adjacent.items():
+            for first in first_edges:
+                for second in adjacent[first[0]]:
+                    component = first[1]["component_id"]
+                    if second[0] == start or second[1]["component_id"] != component:
+                        continue
+                    gap1 = join(first, second)
+                    if gap1 is None:
+                        continue
+                    for third in adjacent[second[0]]:
+                        end = third[0]
+                        if (end in {start, first[0], second[0]} or str(start) >= str(end)
+                                or third[1]["component_id"] != component):
+                            continue
+                        chain = first, second, third
+                        if not any(item[1]["cad_reason"] == "blue-note-block-review" for item in chain):
+                            continue
+                        delta = np.abs(third[3] - first[2])
+                        if min(delta) < 0.25 * max(delta):
+                            continue
+                        gap2 = join(second, third)
+                        if gap2 is not None:
+                            candidates[start, first[0], second[0], end].append((gap1 + gap2, chain))
+
+        if len(candidates) != 1:
+            continue
+        (start, joint1, joint2, end), options = next(iter(candidates.items()))
+        options.sort(key=lambda option: option[0])
+        if len(options) > 1 and options[1][0] - options[0][0] < 2:
+            continue
+        _, chain = options[0]
+
+        # Require one competing automatic edge in the same OCR box.
+        # Leave the candidate alone when another selected edge touches its interior.
+        interior = {joint1, joint2}
+        touching = [
+            edge for edge in edges
+            if edge.get("cad_include") is True
+            and {edge.get("from"), edge.get("to")} & interior
+        ]
+        if len(touching) != 1 or touching[0] not in selected:
+            continue
+        competitor = touching[0]
+        if (competitor.get("component_id") != chain[0][1]["component_id"]
+                or competitor.get("source") == "manual"
+                or competitor.get("cad_reason") != "collinear-continuation"):
+            continue
+
+        points = []
+        for _, _, a, b in chain:
+            for point in (a.tolist(), b.tolist()):
+                if not points or math.dist(points[-1], point) > 0.01:
+                    points.append(point)
+
+        source_edges = [item[1] for item in chain]
+        competitor["cad_include"] = False
+        competitor["cad_reason"] = "raster-diagonal-alternative-review"
+        edges.append({
+            "id": f"E{next_id}",
+            "from": start,
+            "to": end,
+            "geometry": points,
+            "source": "candidate",
+            "detector": "RASTER_DIAGONAL",
+            "component_id": source_edges[0]["component_id"],
+            "confidence": min(float(edge.get("confidence") or 0) for edge in source_edges),
+            "cad_include": True,
+            "cad_reason": "raster-diagonal-recovery",
+            "recovered_from": [edge["id"] for edge in source_edges],
+        })
+        next_id += 1
+        recovered += 1
+
+    return recovered
