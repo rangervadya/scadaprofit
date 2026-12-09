@@ -3,3 +3,4 @@ opencv-python-headless==4.11.0.86
 Pillow==11.1.0
 pytesseract==0.3.13
 CairoSVG==2.7.1
+ezdxf==1.4.5

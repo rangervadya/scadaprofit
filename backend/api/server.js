@@ -1974,8 +1974,16 @@ app.get('/api/manual-cad/projects/:id/export.dwg', limitHeavyRequests, async (re
     const project = await readCadSheet(id);
     scratch = await mkdtemp(path.join(os.tmpdir(), 'cad-dwg-'));
     await writeFile(path.join(scratch, 'sheet.dxf'), renderManualCadDxf(project), 'utf8');
-    await convertDwg('dxf2dwg', ['--as', 'r2000', '-o', 'sheet.dwg', 'sheet.dxf'],
-      { cwd: scratch, timeout: 60000, maxBuffer: 2097152 });
+    const options = { cwd: scratch, timeout: 60000, maxBuffer: 2097152 };
+    await convertDwg('/opt/venv/bin/python', [
+      path.join(__dirname, '../engine/prepare_dwg_dxf.py'), 'sheet.dxf', 'prepared.dxf',
+    ], options);
+    const { stdout, stderr } = await convertDwg(
+      'dxf2dwg', ['--as', 'r2000', '-o', 'sheet.dwg', 'prepared.dxf'], options,
+    );
+    if (/^\s*ERROR:/m.test(`${stdout}\n${stderr}`)) {
+      throw new Error('LibreDWG reported a conversion error');
+    }
     const bytes = await readFile(path.join(scratch, 'sheet.dwg'));
     if (bytes.length < 64 || bytes.toString('ascii', 0, 6) !== 'AC1015') throw new Error('Invalid DWG output');
     res.attachment('manual-cad-' + id.slice(0, 8) + '.dwg');
