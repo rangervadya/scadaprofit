@@ -5,8 +5,45 @@ import math
 import numpy as np
 
 
+def _review_unsupported_margin_strokes(edges, ink):
+    """Keep long, unsupported vertical detections near page sides for review."""
+    height, width = ink.shape[:2]
+    margin = width * 0.05
+
+    for edge in edges:
+        if not edge.get("cad_include"):
+            continue
+
+        points = edge.get("geometry") or []
+        if len(points) < 2:
+            continue
+
+        xs, ys = zip(*points)
+        if max(ys) - min(ys) < height * 0.25 or max(xs) - min(xs) > 3:
+            continue
+        if min(xs) > margin and max(xs) < width - 1 - margin:
+            continue
+
+        y0 = max(0, math.ceil(min(ys)))
+        y1 = min(height, math.floor(max(ys)) + 1)
+        if y1 <= y0:
+            continue
+
+        x = round((min(xs) + max(xs)) / 2)
+        x0 = max(0, x - 2)
+        x1 = min(width, x + 3)
+        if x1 <= x0:
+            continue
+
+        supported_rows = np.any(ink[y0:y1, x0:x1] != 0, axis=1)
+        if supported_rows.mean() < 0.15:
+            edge["cad_include"] = False
+            edge["cad_reason"] = "unsupported-margin-stroke-review"
+
+
 def filter_paper_rules(edges, ink):
-    """Keep exceptionally wide horizontal ruling on the review layer."""
+    """Keep horizontal ruling and unsupported margin strokes for review."""
+    _review_unsupported_margin_strokes(edges, ink)
     width = ink.shape[1]
     ruling = np.count_nonzero(ink, axis=1) >= width * 0.85
     if not ruling.any():
