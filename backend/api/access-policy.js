@@ -18,7 +18,7 @@ const rules = [
   ['GET|POST', /^\/api\/library(?:\/(?:streets|buildings|schemes\/upload|schemes\/[^/]+(?:\/(?:status|analyze))?))?$/, 'schemes:manage'],
   ['GET|POST', /^\/api\/jobs\/[^/]+\/(graph|connections|review)$/, 'schemes:manage'],
   ['POST', /^\/api\/analyze$/, 'schemes:manage'],
-  ['GET|POST|PUT', /^\/api\/manual-cad\/(?:projects(?:\/[^/]+(?:\/(?:source|preview\.svg|export\.svg|export\.dxf))?)?|import-(?:job|source-job|workforce-report)\/[^/]+)$/, 'cad:manage'],
+  ['GET|POST|PUT', /^\/api\/manual-cad\/(?:projects(?:\/[^/]+(?:\/(?:source|preview\.svg|export\.svg|export\.dxf|export\.dwg))?)?|import-(?:job|source-job|workforce-report)\/[^/]+)$/, 'cad:manage'],
   ['GET', /^\/jobs\//, 'schemes:manage'],
   ['POST', /^\/api\/conclusion\/json\/import$/, 'conclusion:json:import'],
   ['POST', /^\/api\/conclusion\/json\/export$/, 'conclusion:json:export'],
