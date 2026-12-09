@@ -147,3 +147,48 @@ def recover_vertical_connections(nodes, edges, ink, text_mask=None):
             node['degree'] += 1
             node['review'] = False
     return added
+
+
+def review_ocr_note_strokes(edges, annotations):
+    """Keep blue strokes inside compact, clustered OCR boxes for review."""
+    boxes = []
+    for annotation in annotations or ():
+        if annotation.get("source") != "tesseract":
+            continue
+        text = annotation.get("text") or ""
+        if not any(char.isalpha() for char in text):
+            continue
+        if sum(char.isalnum() for char in text) < 2:
+            continue
+        box = annotation.get("bbox") or {}
+        try:
+            x, y, width, height = (float(box[key]) for key in ("x", "y", "w", "h"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 8 <= width <= 150 and 8 <= height <= 65:
+            boxes.append((x, y, width, height))
+
+    centers = [(x + width / 2, y + height / 2) for x, y, width, height in boxes]
+    supported = []
+    for (x, y, width, height), (cx, cy) in zip(boxes, centers):
+        rows = [ny for nx, ny in centers if abs(nx - cx) <= 150 and abs(ny - cy) <= 120]
+        if len(rows) >= 4 and max(rows) - min(rows) >= 35:
+            supported.append((x - 3, y - 3, x + width + 3, y + height + 3))
+
+    demoted = 0
+    for edge in edges:
+        if edge.get("cad_include") is not True:
+            continue
+        if edge.get("source") == "manual" or edge.get("inkColor") != "blue":
+            continue
+        points = edge.get("geometry") or []
+        if len(points) < 2:
+            continue
+        if any(
+            all(left <= x <= right and top <= y <= bottom for x, y in points)
+            for left, top, right, bottom in supported
+        ):
+            edge["cad_include"] = False
+            edge["cad_reason"] = "ocr-note-stroke-review"
+            demoted += 1
+    return demoted
