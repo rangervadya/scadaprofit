@@ -845,13 +845,72 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     matches.sort((a, b) => a.end[0] - b.end[0]);
     const right = matches[0];
     if (!right) continue;
-    const points = [left.end, right.end];
+    // Keep an observed branch endpoint as a vertex of the recovered trunk
+    // only when raw horizontal and vertical strokes share that exact contact.
+    const [trunkStartX, trunkStartY] = left.end;
+    const [trunkEndX, trunkEndY] = right.end;
+    const trunkSpan = trunkEndX - trunkStartX;
+    const contacts = [];
+    for (const pipe of pipes) {
+      if (pipe.visible === false || pipe.reviewOnly || pipe.kind !== 'pipe' ||
+          pipe === left.pipe || pipe === right.pipe || pipe.points.length < 2) continue;
+      for (const [tip, inner] of [
+        [pipe.points[0], pipe.points[1]],
+        [pipe.points.at(-1), pipe.points.at(-2)],
+      ]) {
+        const [x, y] = tip;
+        const rise = Math.abs(y - inner[1]);
+        const trunkY = trunkStartY + (x - trunkStartX) * (trunkEndY - trunkStartY) / trunkSpan;
+        if (x <= trunkStartX + 8 || x >= trunkEndX - 8 || rise < 8 ||
+            Math.abs(x - inner[0]) > rise * .3 || Math.abs(y - trunkY) > .75) continue;
+
+        const verticalNodes = new Set();
+        const horizontalNodes = new Set();
+        for (const edge of rawEdges) {
+          if (!edge || edge.source === 'manual' ||
+              edge.text_crossing || (edge.ocr_overlap ?? 0) >= .10 ||
+              edge.cad_reason === 'note-region-review' ||
+              edge.cad_reason === 'ocr-note-stroke-review') continue;
+
+          const raw = edge.raw_geometry;
+          const geometry = edge.geometry;
+          if (!Array.isArray(raw) || raw.length !== 2 ||
+              !Array.isArray(geometry) || geometry.length < 2 ||
+              edge.from == null || edge.to == null) continue;
+          const [a, b] = raw;
+          const nearA = distance2d(a, tip) <= .75;
+          const nearB = distance2d(b, tip) <= .75;
+          if (nearA === nearB) continue;
+
+          const forward =
+            distance2d(a, geometry[0]) + distance2d(b, geometry.at(-1));
+          const reverse =
+            distance2d(b, geometry[0]) + distance2d(a, geometry.at(-1));
+          const tipIsFrom = nearA === (forward <= reverse);
+          const nodeId = String(tipIsFrom ? edge.from : edge.to);
+          const dx = Math.abs(b[0] - a[0]);
+          const dy = Math.abs(b[1] - a[1]);
+          if (dy >= 8 && dx <= dy * .3) verticalNodes.add(nodeId);
+          if (dx >= 25 && dy <= dx * .16) horizontalNodes.add(nodeId);
+        }
+
+        if ([...verticalNodes].some(id => horizontalNodes.has(id)) &&
+            !contacts.some(point => distance2d(point, tip) <= .75)) {
+          contacts.push(tip);
+        }
+      }
+    }
+
+    contacts.sort((a, b) => a[0] - b[0]);
+    const points = [left.end, ...contacts, right.end];
     const id = safeId(`ink_trunk_gap_${left.pipe.id}_${right.pipe.id}`, 'ink_trunk_gap');
     if (usedPipeIds.has(id)) continue;
     usedPipeIds.add(id);
     pipes.push({ id, points, kind: 'pipe', name: '', diameter: '', visible: true,
       source: 'ink-supported-trunk', reviewOnly: false });
-    primaryStrokeSegments.push(points);
+    for (let i = 1; i < points.length; i += 1) {
+      primaryStrokeSegments.push([points[i - 1], points[i]]);
+    }
   }
 
   const pipesById = new Map(pipes.map(pipe => [pipe.id, pipe]));

@@ -357,3 +357,164 @@ def recover_raster_diagonal(edges, bgr, ocr_status):
         recovered += 1
 
     return recovered
+
+
+def recover_raster_tee_runs(edges, bgr):
+    """Recover two raster-backed runs with a shared observed branch contact."""
+    height, width = bgr.shape[:2]
+    ink = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) < 185
+
+    def supported(a, b):
+        length = float(np.linalg.norm(b - a))
+        points = np.rint(np.linspace(a, b, max(2, round(length) + 1))).astype(int)
+        hits = [
+            0 <= x < width and 0 <= y < height
+            and ink[max(0, y-2):y+3, max(0, x-2):x+3].any()
+            for x, y in points
+        ]
+        breaks = "".join("1" if hit else "0" for hit in hits).split("1")
+        return np.mean(hits) >= .95 and max(map(len, breaks)) <= 3
+
+    def straight(a, b):
+        na, nb = np.linalg.norm(a), np.linalg.norm(b)
+        return bool(na and nb and np.dot(a, b) >= na * nb * math.cos(math.radians(8)))
+
+    def joined(left, right):
+        _, _, a, b = left
+        _, _, c, d = right
+        gap = c - b
+        length = np.linalg.norm(gap)
+        if length > min(width, height) * .075 or not straight(b-a, d-c):
+            return False
+        return length <= .5 or (
+            straight(b-a, gap) and straight(gap, d-c) and supported(b, c)
+        )
+
+    adjacent = defaultdict(list)
+    for edge in edges:
+        if (edge.get("cad_include") is not False
+                or edge.get("cad_reason") != "ambiguous-component"
+                or edge.get("continuation_candidate") is not True
+                or edge.get("source") == "manual"
+                or edge.get("text_crossing")
+                or (edge.get("ocr_overlap") or 0) >= .10):
+            continue
+        raw = edge.get("raw_geometry") or []
+        geometry = edge.get("geometry") or []
+        start, end = edge.get("from"), edge.get("to")
+        component = edge.get("component_id")
+        if len(raw) != 2 or len(geometry) != 2 or not component or not start or not end or start == end:
+            continue
+        a, b = np.asarray(raw, dtype=float)
+        g0, g1 = np.asarray(geometry, dtype=float)
+        if np.linalg.norm(a-g0) + np.linalg.norm(b-g1) > np.linalg.norm(b-g0) + np.linalg.norm(a-g1):
+            a, b = b, a
+        if np.linalg.norm(b-a) < 8 or not supported(a, b):
+            continue
+
+        dx, dy = np.abs(b-a)
+        if dy <= dx * .16:
+            axis = 0
+        elif dx <= dy * .16:
+            axis = 1
+        else:
+            continue
+        adjacent[component, axis, start].append((end, edge, a, b))
+        adjacent[component, axis, end].append((start, edge, b, a))
+
+    horizontal = defaultdict(list)
+    vertical = defaultdict(list)
+    for (component, axis, start), first_edges in adjacent.items():
+        for first in first_edges:
+            for second in adjacent[component, axis, first[0]]:
+                if second[0] == start or not joined(first, second):
+                    continue
+                for third in adjacent[component, axis, second[0]]:
+                    if third[0] in {start, first[0], second[0]} or not joined(second, third):
+                        continue
+                    chain = (first, second, third)
+                    if axis == 0:
+                        if third[3][0] > first[2][0]:
+                            horizontal[component, second[0]].append((start, chain))
+                    else:
+                        vertical[component, start].append(chain)
+
+    def geometry(parts):
+        points = []
+        for _, _, a, b in parts:
+            for point in (a.tolist(), b.tolist()):
+                if not points or math.dist(points[-1], point) > .01:
+                    points.append(point)
+        return points
+
+    def activate(edge, start, end, points, source_ids):
+        edge.update(
+            {"from": start, "to": end, "geometry": points,
+             "auto_joined_gap": False, "cad_include": True,
+             "cad_reason": "raster-tee-continuation", "recovered_from": source_ids}
+        )
+
+    recovered = 0
+    used = set()
+    for key, runs in horizontal.items():
+        pairs = [
+            (start, trunk, branch)
+            for start, trunk in runs
+            for branch in vertical.get(key, [])
+            if np.linalg.norm(trunk[2][2] - branch[0][2]) <= .75
+        ]
+        if len(pairs) != 1:
+            continue
+        start, trunk, branch = pairs[0]
+        trunk_ids = [part[1]["id"] for part in trunk]
+        branch_ids = [part[1]["id"] for part in branch]
+        ids = set(trunk_ids + branch_ids)
+        if len(ids) != 6 or ids & used:
+            continue
+
+        # Preserve internal graph connections if another accepted edge uses them.
+        internal = {trunk[0][0], branch[0][0], branch[1][0]}
+        blockers = [
+            edge for edge in edges
+            if edge.get("cad_include") is True
+            and {edge.get("from"), edge.get("to")} & internal
+        ]
+        if blockers:
+            if len(blockers) != 1:
+                continue
+            blocker = blockers[0]
+            raw = blocker.get("raw_geometry") or []
+            if (blocker.get("source") == "manual" or blocker.get("detector") == "MANUAL"
+                    or blocker.get("cad_reason") != "collinear-continuation"
+                    or len(raw) != 2):
+                continue
+
+            a, b = np.asarray(raw, dtype=float)
+            delta = b - a
+            length = float(np.linalg.norm(delta))
+            if not 8 <= length <= min(width, height) * .03:
+                continue
+
+            normal = np.array([-delta[1], delta[0]]) / length
+            points = np.linspace(a, b, max(2, round(length) + 1))
+            hits = np.zeros(len(points), dtype=bool)
+            for offset in (-1, 0, 1):
+                xs, ys = np.rint(points + offset * normal).astype(int).T
+                valid = (0 <= xs) & (xs < width) & (0 <= ys) & (ys < height)
+                hits[valid] |= ink[ys[valid], xs[valid]]
+
+            if hits.mean() >= .50 or hits[:8].mean() >= .50 or hits[-8:].mean() >= .50:
+                continue
+            blocker["cad_include"] = False
+            blocker["cad_reason"] = "unsupported-tee-contact-review"
+
+        junction = key[1]
+        activate(trunk[1][1], start, junction, geometry(trunk[:2]), trunk_ids[:2])
+        activate(branch[0][1], junction, branch[-1][0], geometry(branch), branch_ids)
+        trunk[2][1]["cad_include"] = True
+        trunk[2][1]["cad_reason"] = "raster-tee-continuation"
+
+        used.update(ids)
+        recovered += 1
+
+    return recovered

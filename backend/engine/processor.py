@@ -42,7 +42,7 @@ from pipeline_diagnostics import build_pipeline_diagnostics
 from reference_vectorization import build_reference_trace
 from centerline_vectorization import build_centerline_trace
 from geometry_recovery import filter_paper_rules, recover_vertical_connections
-from geometry_recovery import recover_raster_diagonal, review_ocr_note_strokes
+from geometry_recovery import recover_raster_diagonal, recover_raster_tee_runs, review_ocr_note_strokes
 from openrouter_ai import (
     DEFAULT_MODEL as DEFAULT_OPENROUTER_MODEL, test_openrouter_ai,
     openrouter_ocr_annotations, openrouter_semantic_routes,
@@ -6015,6 +6015,7 @@ def select_primary_cad_edges(nodes: list[dict[str, Any]], edges: list[dict[str, 
     blue_note_edges = _demote_blue_note_edges(edges, bgr) if bgr is not None else 0
     excluded_notes += review_ocr_note_strokes(edges, annotations)
     recovered_diagonals = recover_raster_diagonal(edges, bgr, ocr_status or {}) if bgr is not None else 0
+    recovered_tee_runs = recover_raster_tee_runs(edges, bgr) if bgr is not None else 0
     selected = sum(1 for edge in edges if edge.get('cad_include'))
     reason_counts: dict[str, int] = {}
     for edge in edges:
@@ -6027,6 +6028,7 @@ def select_primary_cad_edges(nodes: list[dict[str, Any]], edges: list[dict[str, 
         'cad_review_edges': len(edges) - selected,
         'cad_recovered_vertical_connections': recovered,
         'cad_recovered_raster_diagonals': recovered_diagonals,
+        'cad_recovered_raster_tee_runs': recovered_tee_runs,
         'cad_primary_paths': recovered + sum(1 for path in paths if path['edges'] and all(edges[i].get('cad_include') for i in path['edges'])),
         'cad_selection_reasons': reason_counts,
         'cad_min_path_px': int(round(min_path)),
