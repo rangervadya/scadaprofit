@@ -3661,6 +3661,44 @@ def _text_region_mask(shape: tuple[int, int], annotations: list[dict[str, Any]] 
             cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
     return mask
 
+
+def _semantic_route_text_mask(shape: tuple[int, int],
+                              annotations: list[dict[str, Any]] | None) -> np.ndarray:
+    """Add weak Tesseract boxes only to Qwen-route validation.
+
+    The general OCR mask stays conservative so uncertain OCR cannot erase
+    OpenCV linework. Semantic proposals need the extra guard because ink
+    support alone cannot distinguish a pipe from strokes in a handwritten list.
+    """
+    height, width = shape
+    mask = _text_region_mask(shape, annotations)
+
+    for item in annotations or []:
+        if str(item.get('source') or '') not in {'tesseract', 'tesseract-tile'}:
+            continue
+        if item.get('verified') is True:
+            continue
+
+        box = item.get('bbox')
+        if not isinstance(box, dict):
+            continue
+        try:
+            if float(box.get('w', 0) or 0) < 2 or float(box.get('h', 0) or 0) < 2:
+                continue
+            left, top, right, bottom = _expanded_text_box(box)
+        except (TypeError, ValueError, KeyError):
+            continue
+
+        x1 = max(0, int(math.floor(left)))
+        y1 = max(0, int(math.floor(top)))
+        x2 = min(width - 1, int(math.ceil(right)))
+        y2 = min(height - 1, int(math.ceil(bottom)))
+        if x2 >= x1 and y2 >= y1:
+            cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
+
+    return mask
+
+
 def _blue_callout_ring_boxes(bgr):
     """Vote for a circular outline even when the blue ink has small gaps."""
     height, width = bgr.shape[:2]
@@ -7049,8 +7087,9 @@ def _analyze(input_path: str, out_dir: str, template_path: str | None, rotation_
         ocr_status=ocr_status, annotations=annotations, bgr=bgr,
     )
     primary_opencv_edges = [edge for edge in edges if edge.get('cad_include')]
+    semantic_text_mask = _semantic_route_text_mask((h, w), annotations)
     primary_semantic_routes, semantic_validation = validate_primary_semantic_routes(
-        semantic_routes, ink, text_mask, primary_opencv_edges, min(w, h)
+        semantic_routes, ink, semantic_text_mask, primary_opencv_edges, min(w, h)
     )
     # Legacy cloud fallback stays guarded off in local-only mode. Qwen proposals
     # are already the only semantic route source in the production path.
