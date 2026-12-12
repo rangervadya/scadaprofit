@@ -428,15 +428,20 @@ async function readManualCadGraph(jobId) {
   const jobDir = path.join(DATA, jobId);
   const rawGraph = await readFile(path.join(jobDir, 'graph.json'));
   const graph = JSON.parse(rawGraph.toString('utf8'));
-  try {
-    const review = JSON.parse(await readFile(path.join(jobDir, '.hawp-review.json'), 'utf8'));
-    if (review?.graphSha256 === createHash('sha256').update(rawGraph).digest('hex') &&
-        Array.isArray(review.candidates)) {
-      graph.hawpReviewCandidates = review.candidates;
+  const graphSha256 = createHash('sha256').update(rawGraph).digest('hex');
+  await Promise.all([
+    ['.hawp-review.json', 'hawpReviewCandidates'],
+    ['.raster-review.json', 'rasterReviewCandidates'],
+  ].map(async ([name, field]) => {
+    try {
+      const review = JSON.parse(await readFile(path.join(jobDir, name), 'utf8'));
+      if (review?.graphSha256 === graphSha256 && Array.isArray(review.candidates)) {
+        graph[field] = review.candidates;
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') console.warn(`[CAD] ${name} for ${jobId} could not be read:`, error.message);
     }
-  } catch (error) {
-    if (error.code !== 'ENOENT') console.warn(`[CAD] HAWP review for ${jobId} could not be read:`, error.message);
-  }
+  }));
   return graph;
 }
 async function readCadSheet(id) {

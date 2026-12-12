@@ -1423,21 +1423,27 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     });
   }
 
-  const hawpCandidates = Array.isArray(graph?.hawpReviewCandidates) ? graph.hawpReviewCandidates : [];
+  const routeSuggestions = [
+    ...(Array.isArray(graph?.rasterReviewCandidates) ? graph.rasterReviewCandidates : [])
+      .slice(0, 32).map(candidate => ({ candidate, source: 'raster' })),
+    ...(Array.isArray(graph?.hawpReviewCandidates) ? graph.hawpReviewCandidates : [])
+      .slice(0, 32).map(candidate => ({ candidate, source: 'hawp' })),
+  ];
   const primaryPipesById = new Map(pipes.filter(pipe => pipe.visible !== false && !pipe.reviewOnly)
     .map(pipe => [pipe.id, pipe]));
   const attachToEnd = (pipe, point) => [pipe.points[0], pipe.points.at(-1)]
     .find(end => distance2d(end, point) <= .75);
-  for (const candidate of hawpCandidates.slice(0, 32)) {
+  const suggestedGaps = new Set();
+  for (const { candidate, source } of routeSuggestions) {
     if (pipes.length >= MAX_PIPES) break;
     if (typeof candidate?.id !== 'string' || !/^[a-zA-Z0-9_-]{1,48}$/.test(candidate.id)) continue;
-    const id = `review_hawp_${candidate.id}`;
+    const id = `review_${source}_${candidate.id}`;
     if (usedPipeIds.has(id) || !Array.isArray(candidate.anchorPipeIds) ||
         candidate.anchorPipeIds.length !== 2) continue;
     const [first, last] = candidate.anchorPipeIds.map(id => primaryPipesById.get(id));
     if (!first || !last || first === last) continue;
     const points = candidate.points;
-    if (!Array.isArray(points) || points.length < 3 || points.length > 8 ||
+    if (!Array.isArray(points) || points.length < (source === 'raster' ? 2 : 3) || points.length > 8 ||
         !points.every(point => Array.isArray(point) && point.length === 2 &&
           point.every(Number.isFinite) && point[0] >= 0 && point[0] < width &&
           point[1] >= 0 && point[1] < height)) continue;
@@ -1447,9 +1453,14 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     const geometry = [start, ...points.slice(1, -1), end];
     if (geometry.slice(1).some((point, index) => distance2d(point, geometry[index]) < 1 ||
         isExcludedStroke({ geometry: [geometry[index], point] }))) continue;
+    const gapKey = JSON.stringify([start, end].sort());
+    if (suggestedGaps.has(gapKey)) continue;
+    suggestedGaps.add(gapKey);
     usedPipeIds.add(id);
     pipes.push({ id, name: '', diameter: '', kind: 'pipe', points: geometry, visible: true,
-      reviewOnly: true, reviewReason: 'HAWP: проверьте восстановление разрыва и оба примыкания по исходному эскизу.' });
+      reviewOnly: true, reviewReason: source === 'raster'
+        ? 'Поиск по растру: проверьте восстановление разрыва и оба примыкания по исходному эскизу.'
+        : 'HAWP: проверьте восстановление разрыва и оба примыкания по исходному эскизу.' });
   }
 
   const noteParts = [
