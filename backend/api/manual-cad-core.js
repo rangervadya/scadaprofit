@@ -1423,6 +1423,35 @@ export function createManualCadProjectFromGraph(graph, { id = randomUUID(), titl
     });
   }
 
+  const hawpCandidates = Array.isArray(graph?.hawpReviewCandidates) ? graph.hawpReviewCandidates : [];
+  const primaryPipesById = new Map(pipes.filter(pipe => pipe.visible !== false && !pipe.reviewOnly)
+    .map(pipe => [pipe.id, pipe]));
+  const attachToEnd = (pipe, point) => [pipe.points[0], pipe.points.at(-1)]
+    .find(end => distance2d(end, point) <= .75);
+  for (const candidate of hawpCandidates.slice(0, 32)) {
+    if (pipes.length >= MAX_PIPES) break;
+    if (typeof candidate?.id !== 'string' || !/^[a-zA-Z0-9_-]{1,48}$/.test(candidate.id)) continue;
+    const id = `review_hawp_${candidate.id}`;
+    if (usedPipeIds.has(id) || !Array.isArray(candidate.anchorPipeIds) ||
+        candidate.anchorPipeIds.length !== 2) continue;
+    const [first, last] = candidate.anchorPipeIds.map(id => primaryPipesById.get(id));
+    if (!first || !last || first === last) continue;
+    const points = candidate.points;
+    if (!Array.isArray(points) || points.length < 3 || points.length > 8 ||
+        !points.every(point => Array.isArray(point) && point.length === 2 &&
+          point.every(Number.isFinite) && point[0] >= 0 && point[0] < width &&
+          point[1] >= 0 && point[1] < height)) continue;
+    const start = attachToEnd(first, points[0]);
+    const end = attachToEnd(last, points.at(-1));
+    if (!start || !end || distance2d(start, end) <= .75) continue;
+    const geometry = [start, ...points.slice(1, -1), end];
+    if (geometry.slice(1).some((point, index) => distance2d(point, geometry[index]) < 1 ||
+        isExcludedStroke({ geometry: [geometry[index], point] }))) continue;
+    usedPipeIds.add(id);
+    pipes.push({ id, name: '', diameter: '', kind: 'pipe', points: geometry, visible: true,
+      reviewOnly: true, reviewReason: 'HAWP: проверьте восстановление разрыва и оба примыкания по исходному эскизу.' });
+  }
+
   const noteParts = [
     `Автоматический черновик по подготовленному изображению. Основных непрерывных маршрутов: ${pipes.filter(pipe => !pipe.reviewOnly).length}; кандидатов для ручной проверки: ${pipes.filter(pipe => pipe.reviewOnly).length}. При наличии топологических меток основной слой ограничен подтверждённой сетью; неоднозначные, непроверенные и короткие изолированные штрихи сохранены отдельно и не попадут в чистовой экспорт без подтверждения.`,
     'Пересечения автоматически не соединяются. Распознанные числа без подтверждённых границ участка сохранены как текст. Неизвестные символы не классифицированы.',

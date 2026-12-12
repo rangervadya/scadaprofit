@@ -424,12 +424,27 @@ function rasterDimensions(buffer, extension = '') {
 function manualProjectPath(id) {
   return path.join(MANUAL_CAD_DIR, id, 'project.json');
 }
+async function readManualCadGraph(jobId) {
+  const jobDir = path.join(DATA, jobId);
+  const rawGraph = await readFile(path.join(jobDir, 'graph.json'));
+  const graph = JSON.parse(rawGraph.toString('utf8'));
+  try {
+    const review = JSON.parse(await readFile(path.join(jobDir, '.hawp-review.json'), 'utf8'));
+    if (review?.graphSha256 === createHash('sha256').update(rawGraph).digest('hex') &&
+        Array.isArray(review.candidates)) {
+      graph.hawpReviewCandidates = review.candidates;
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.warn(`[CAD] HAWP review for ${jobId} could not be read:`, error.message);
+  }
+  return graph;
+}
 async function readCadSheet(id) {
   const project = JSON.parse(await readFile(manualProjectPath(id), 'utf8'));
   if (Number(project.manualEditRevision || 0) !== 0 || !JOB_ID_PATTERN.test(project.sourceJobId || '')) return project;
   let graph;
   try {
-    graph = JSON.parse(await readFile(path.join(DATA, project.sourceJobId, 'graph.json'), 'utf8'));
+    graph = await readManualCadGraph(project.sourceJobId);
   } catch (error) {
     if (error.code === 'ENOENT') return project;
     throw error;
@@ -1635,14 +1650,13 @@ app.post('/api/manual-cad/import-job/:jobId', limitHeavyRequests, async (req, re
   if (!JOB_ID_PATTERN.test(jobId)) return res.status(400).json({ error: 'Некорректный ID задания.' });
   let projectDir = null;
   try {
-    const [rawGraph, preparedImage, library] = await Promise.all([
-      readFile(path.join(DATA, jobId, 'graph.json'), 'utf8'),
+    const [graph, preparedImage, library] = await Promise.all([
+      readManualCadGraph(jobId),
       // The prepared image is in the exact coordinate space of graph.image.
       // Do not fall back to the unrotated upload: that would misalign geometry.
       readFile(path.join(DATA, jobId, 'prepared-input.png')),
       readAddressLibrary()
     ]);
-    const graph = JSON.parse(rawGraph);
     if (!graph?.image?.width || !graph?.image?.height) {
       return res.status(409).json({ error: 'В графе нет размеров подготовленного изображения. Повторно обработай схему перед переносом в CAD.' });
     }
