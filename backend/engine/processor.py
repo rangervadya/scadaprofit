@@ -1449,6 +1449,17 @@ def _run_handwritten_block_ocr(original: Image.Image, seed_items: list[dict[str,
                 confidence = float(raw.get('confidence', raw.get('score', 0)) or 0)
                 if 0 <= confidence <= 1:
                     confidence *= 100
+                # The model saw only this resized crop, not the entire page.
+                # Page clipping can otherwise turn impossible crop coordinates
+                # into plausible OCR masks over unrelated neighbouring pipes.
+                coordinates = [raw_box[key] for key in ('x', 'y', 'w', 'h')]
+                if (not all(math.isfinite(value) for value in coordinates)
+                        or raw_box['w'] <= 0 or raw_box['h'] <= 0
+                        or raw_box['x'] < 0 or raw_box['y'] < 0
+                        or raw_box['x'] + raw_box['w'] > sent_size[0]
+                        or raw_box['y'] + raw_box['h'] > sent_size[1]):
+                    diag['rejected_out_of_bounds_boxes'] = diag.get('rejected_out_of_bounds_boxes', 0) + 1
+                    continue
                 x = int(round(left + raw_box['x'] / max(resize_scale, 1e-9)))
                 y = int(round(top + raw_box['y'] / max(resize_scale, 1e-9)))
                 bw = int(round(raw_box['w'] / max(resize_scale, 1e-9)))
@@ -5750,6 +5761,7 @@ def select_primary_cad_edges(nodes: list[dict[str, Any]], edges: list[dict[str, 
     min_path = max(14.0, float(min_dimension) * 0.016)
     junction_stub = max(min_path, float(min_dimension) * 0.032)
     cycle_min = max(34.0, float(min_dimension) * 0.042)
+    qwen_ocr_complete = bool((ocr_status or {}).get('qwen', {}).get('complete'))
     visited: set[int] = set()
     paths: list[dict[str, Any]] = []
 
@@ -5862,10 +5874,11 @@ def select_primary_cad_edges(nodes: list[dict[str, Any]], edges: list[dict[str, 
             keep = False
             reason = 'text-or-annotation'
         elif has_ambiguous_role and not single_edge_isolated:
-            # A component may be ambiguous only because a hand-drawn pipe was
-            # fragmented by LSD/Hough. Promote it when the individual path is
-            # still a connected multi-edge route with adequate ink support and
-            # little OCR overlap. Dense text/symbol clusters remain review-only.
+            # Connected, ink-backed fragments inside an ambiguous component
+            # are not enough to prove a pipe: handwritten callout leaders and
+            # letters can satisfy those same tests when OCR is incomplete.
+            # Require either complete Qwen text context or independent network
+            # evidence; otherwise preserve the route on the review layer.
             path_edges_data = [edges[index] for index in path_edges]
             path_points = [point for edge in path_edges_data for point in (edge.get('geometry') or [])]
             path_x = [point[0] for point in path_points]
@@ -5882,14 +5895,18 @@ def select_primary_cad_edges(nodes: list[dict[str, Any]], edges: list[dict[str, 
                     na, nb = np.linalg.norm(va), np.linalg.norm(vb)
                     if na > 0 and nb > 0 and abs(float(np.dot(va/na, vb/nb))) < 0.90:
                         path_turns += 1
-            ambiguous_route_candidate = (
+            topology_backed_route = any(
+                bool(edges[index].get('topology_network_candidate')) for index in path_edges
+            )
+            has_independent_context = qwen_ocr_complete or topology_backed_route
+            ambiguous_route_candidate = has_independent_context and (
                 len(path_edges) >= 2 and total >= max(24.0, float(min_dimension) * 0.027)
                 and path_extent >= max(18.0, float(min_dimension) * 0.020)
                 and path_support >= 0.27 and path_overlap < 0.16
                 and path_turns <= 7 and max(start_degree, end_degree) <= 5
             )
             keep = ambiguous_route_candidate
-            reason = 'ambiguous-but-connected-route' if keep else 'ambiguous-component'
+            reason = 'supported-ambiguous-route' if keep else 'ambiguous-component-review'
 
         elif is_cycle:
             keep = total >= cycle_min

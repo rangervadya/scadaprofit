@@ -765,6 +765,46 @@ class GraphTests(unittest.TestCase):
         processor.select_primary_cad_edges(nodes, edges, 900)
         self.assertFalse(any(edge["cad_include"] for edge in edges))
 
+    def test_ambiguous_connected_ink_without_network_evidence_stays_review(self):
+        # Strong ink and a connected polyline can also be a handwritten leader.
+        # Keep an ambiguous component in review unless topology independently
+        # confirms it as a network candidate or OCR has completed.
+        segments = [
+            {"x1": 10.0, "y1": 50.0, "x2": 40.0, "y2": 50.0,
+             "source": "LSD", "support": .98, "length": 30.0, "angle": 0.0},
+            {"x1": 40.0, "y1": 50.0, "x2": 70.0, "y2": 50.0,
+             "source": "LSD", "support": .98, "length": 30.0, "angle": 0.0},
+        ]
+        nodes, edges, _ = processor.endpoint_clusters(segments)
+        for edge in edges:
+            edge['component_role'] = 'ambiguous'
+            edge['topology_network_candidate'] = False
+
+        stats = processor.select_primary_cad_edges(nodes, edges, 100)
+
+        self.assertEqual(stats['cad_primary_edges'], 0)
+        self.assertTrue(all(not edge['cad_include'] for edge in edges))
+        self.assertTrue(all(edge['cad_reason'] == 'ambiguous-component-review' for edge in edges))
+
+    def test_complete_qwen_ocr_context_keeps_supported_ambiguous_route(self):
+        segments = [
+            {"x1": 10.0, "y1": 50.0, "x2": 40.0, "y2": 50.0,
+             "source": "LSD", "support": .98, "length": 30.0, "angle": 0.0},
+            {"x1": 40.0, "y1": 50.0, "x2": 70.0, "y2": 50.0,
+             "source": "LSD", "support": .98, "length": 30.0, "angle": 0.0},
+        ]
+        nodes, edges, _ = processor.endpoint_clusters(segments)
+        for edge in edges:
+            edge['component_role'] = 'ambiguous'
+            edge['topology_network_candidate'] = False
+
+        stats = processor.select_primary_cad_edges(
+            nodes, edges, 100, ocr_status={'qwen': {'complete': True}}
+        )
+
+        self.assertEqual(stats['cad_primary_edges'], len(edges))
+        self.assertTrue(all(edge['cad_reason'] == 'supported-ambiguous-route' for edge in edges))
+
     def test_multi_edge_pipe_route_remains_primary(self):
         # A connected pipe with a real elbow is retained; only isolated strokes
         # and text-like components are denied automatic promotion.
@@ -1770,9 +1810,11 @@ class Recovery431RegressionTests(unittest.TestCase):
             {'id': 'E2', 'from': 'N2', 'to': 'N3', 'geometry': [[60, 20], [60, 90]],
              'component_id': 'C1', 'component_role': 'ambiguous', 'ink_support': .85, 'ocr_overlap': 0.0},
         ]
-        stats = processor.select_primary_cad_edges(nodes, edges, 500)
+        stats = processor.select_primary_cad_edges(
+            nodes, edges, 500, ocr_status={'qwen': {'complete': True}}
+        )
         self.assertEqual(stats['cad_primary_edges'], 2)
-        self.assertTrue(all(edge['cad_reason'] == 'ambiguous-but-connected-route' for edge in edges))
+        self.assertTrue(all(edge['cad_reason'] == 'supported-ambiguous-route' for edge in edges))
 
     def test_low_confidence_text_is_exported_to_frozen_text_review(self):
         annotations = [{

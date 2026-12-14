@@ -16,7 +16,7 @@ class AmbiguousContinuationTests(unittest.TestCase):
         nodes, edges = self.star('ambiguous')
         processor.select_primary_cad_edges(nodes, edges, 1000)
         self.assertTrue(all(not edge['cad_include'] for edge in edges))
-        self.assertTrue(all(edge['cad_reason'] == 'ambiguous-component' for edge in edges))
+        self.assertTrue(all(edge['cad_reason'] == 'ambiguous-component-review' for edge in edges))
 
     def test_endpoint_hint_does_not_override_ambiguous_veto(self):
         nodes, edges = self.star('ambiguous')
@@ -37,7 +37,9 @@ class AmbiguousContinuationTests(unittest.TestCase):
                   'component_id': 'route', 'component_role': 'ambiguous',
                   'ink_support': .95, 'ocr_overlap': 0.0}
                  for i, (a, b) in enumerate([('A', 'B'), ('B', 'C')])]
-        processor.select_primary_cad_edges(nodes, edges, 1000)
+        processor.select_primary_cad_edges(
+            nodes, edges, 1000, ocr_status={'qwen': {'complete': True}}
+        )
         self.assertTrue(all(edge['cad_include'] for edge in edges))
 
 
